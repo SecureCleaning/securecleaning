@@ -174,6 +174,7 @@ test('generic jobs interest stays unverified; verified portal identity cannot se
 test('quote and scope document helpers deny before loading pricing or protected quote content',async()=>{
   let reads=0
   const workflow=load('src/lib/quoteWorkflowData.ts',{
+    '@/lib/quoteEmailHistory':{hasPreviousQuoteEmail:async()=>{reads++;throw Error('unexpected delivery history read')}},
     '@/lib/quoteStaffAccess':{canStaffAccessQuote:async()=>false},'@/lib/quoteBookingAccess':{resolveQuoteCapability:async()=>null},
     '@/lib/supabase':{getAdminSupabase:()=>{reads++;throw Error('unexpected read')}},'@/lib/quoteWorkflow':{},
     '@/lib/pricing':{getQuotePricingConfig:async()=>{reads++;throw Error('unexpected read')}},

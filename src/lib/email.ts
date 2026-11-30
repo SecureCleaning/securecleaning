@@ -271,6 +271,7 @@ export async function buildUpdatedQuoteEmail(
   inputs: QuoteInputs,
   displayPrice: FirmQuoteDisplayPrice,
   options?: {
+    isUpdate?: boolean
     archiveBeforeSend?: (payload: { from: string; to: string; subject: string; html: string; cc?: string[]; replyTo: string }) => Promise<void>
     // Server-resolved before claiming a final send, so lookup failures remain retryable.
     agentCc?: string[]
@@ -284,6 +285,7 @@ export async function buildUpdatedQuoteEmail(
   },
   documentAccessToken = '',
 ) {
+  const isUpdate = options?.isUpdate === true
   const businessLabel = inputs.businessName?.trim() || 'your premises'
   const cityLabel = inputs.city === 'brisbane' ? 'Queensland' : inputs.city === 'melbourne' ? 'Melbourne' : 'Sydney'
   const finalQuoteUrl = `${SITE_URL}/quote/${quoteRef}?${new URLSearchParams({ variant: 'final', ...(documentAccessToken ? { access: documentAccessToken } : {}) }).toString()}`
@@ -295,8 +297,8 @@ export async function buildUpdatedQuoteEmail(
   const industryToken = /<<industry>>|&lt;&lt;industry&gt;&gt;/gi
   const hasIndustry = [options?.subject, options?.message, options?.messageHtml].some(value => /<<industry>>|&lt;&lt;industry&gt;&gt;/i.test(value || ''))
   const industry = hasIndustry ? await (await import('./premisesCatalogServer')).resolveQuoteIndustry(quoteRef) : ''
-  const subject = options?.subject?.trim().replace(industryToken, () => industry) || `Your updated Secure Cleaning quote — ${quoteRef}`
-  const message = options?.message?.trim().replace(industryToken, () => industry) || 'Following our review of your requirements, your updated quote is ready to view online.'
+  const subject = options?.subject?.trim().replace(industryToken, () => industry) || `Your ${isUpdate ? 'updated ' : ''}Secure Cleaning quote — ${quoteRef}`
+  const message = options?.message?.trim().replace(industryToken, () => industry) || `Following our review of your requirements, your ${isUpdate ? 'updated ' : ''}quote is ready to view online.`
   const automaticGreetingHtml = startsWithGreeting(message)
     ? ''
     : `<p>Hi ${escapeHtml(inputs.contactName.trim().split(/\s+/)[0] || 'there')},</p>`
@@ -321,15 +323,15 @@ export async function buildUpdatedQuoteEmail(
       <div style="font-family: Arial, sans-serif; max-width: 620px; margin: 0 auto; color: #334155;">
         <div style="background: #1a2744; padding: 24px; text-align: center;">
           <h1 style="color: white; margin: 0; font-size: 24px;">Secure Cleaning</h1>
-          <p style="color: #22c55e; margin: 4px 0 0;">Updated Quote Confirmation</p>
+          <p style="color: #22c55e; margin: 4px 0 0;">${isUpdate ? 'Updated Quote' : 'Your Quote'}</p>
         </div>
         <div style="padding: 32px 24px;">
           ${automaticGreetingHtml}
           ${messageHtml}
-          <p>Your updated quote for <strong>${escapeHtml(businessLabel)}</strong> is ready to view online.</p>
+          <p>Your ${isUpdate ? 'updated ' : ''}quote for <strong>${escapeHtml(businessLabel)}</strong> is ready to view online.</p>
 
           <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 22px; margin: 24px 0;">
-            <div style="color: #166534; font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: .08em;">Updated price per visit</div>
+            <div style="color: #166534; font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: .08em;">${isUpdate ? 'Updated price' : 'Price'} per visit</div>
             <div style="color: #14532d; font-size: 28px; font-weight: bold; margin-top: 6px;">${priceLabel}</div>
             <div style="color: #166534; font-size: 13px; margin-top: 6px;">Prices exclude GST · Quote reference: ${quoteRef}</div>
           </div>
@@ -342,9 +344,9 @@ export async function buildUpdatedQuoteEmail(
             ${roomSummary.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}
           </ul>
 
-          <p style="margin-top: 28px;">Please use the links below to review the updated quote and the scope of works.</p>
+          <p style="margin-top: 28px;">Please use the links below to review the ${isUpdate ? 'updated ' : ''}quote and the scope of works.</p>
           <p style="margin: 28px 0;">
-            <a href="${finalQuoteUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background: #22c55e; color: white; padding: 14px 22px; border-radius: 6px; text-decoration: none; font-weight: bold; margin-right: 8px;">View Updated Quote</a>
+            <a href="${finalQuoteUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background: #22c55e; color: white; padding: 14px 22px; border-radius: 6px; text-decoration: none; font-weight: bold; margin-right: 8px;">View ${isUpdate ? 'Updated ' : ''}Quote</a>
             <a href="${scopeUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background: #0b5f74; color: white; padding: 14px 22px; border-radius: 6px; text-decoration: none; font-weight: bold; margin-top: 8px;">View Scope of Works</a>
             ${options?.includeConsumablesCatalogue ? `<a href="${consumablesUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background: #d39f2a; color: #172033; padding: 14px 22px; border-radius: 6px; text-decoration: none; font-weight: bold; margin-top: 8px; margin-left: 8px;">View Consumables Pricing</a>` : ''}
           </p>

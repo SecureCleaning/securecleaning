@@ -1,7 +1,7 @@
 'use client'
 
 import QuoteEmailTemplateEditor from '@/components/admin/QuoteEmailTemplateEditor'
-import { quoteEmailDraft as mergeQuoteEmailDraft } from '@/lib/quoteEmailTemplate'
+import { firstQuoteWording, quoteEmailDraft as mergeQuoteEmailDraft } from '@/lib/quoteEmailTemplate'
 import { QUOTE_TERMS_PDF_PATH } from '@/lib/quoteTerms'
 
 import { appendSavedQuoteField, overrideIncludedQuoteField, getSavedQuoteOptions, appendGlobalQuoteTask } from '@/lib/savedQuoteFields'
@@ -212,8 +212,8 @@ export default function QuoteWorkflowEditor({
   const [quoteEmailRich, setQuoteEmailRich] = useState({ html: '', document: null as Record<string, unknown> | null })
   const [quoteEmailDraft, setQuoteEmailDraft] = useState({
     to: quote.finalDocument?.inputs.email ?? quote.inputs.email,
-    subject: `Your updated Secure Cleaning quote — ${quote.quoteRef}`,
-    message: 'Following our review of your requirements, your updated quote is ready to view online.',
+    subject: `Your ${quote.hasPreviousQuoteEmail ? 'updated ' : ''}Secure Cleaning quote — ${quote.quoteRef}`,
+    message: `Following our review of your requirements, your ${quote.hasPreviousQuoteEmail ? 'updated ' : ''}quote is ready to view online.`,
   })
 
   const [quoteTemplateCanEdit, setQuoteTemplateCanEdit] = useState(false)
@@ -226,8 +226,8 @@ export default function QuoteWorkflowEditor({
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || 'Unable to load template.')
       const draft = mergeQuoteEmailDraft(data.template, { quote_ref: quote.quoteRef, business_name: quote.finalDocument?.inputs.businessName || quote.inputs.businessName || '' })
-      setQuoteEmailDraft(current => ({ ...current, subject: draft.subject, message: draft.body }))
-      setQuoteEmailRich({ html: draft.bodyHtml, document: null })
+      setQuoteEmailDraft(current => ({ ...current, subject: quote.hasPreviousQuoteEmail ? draft.subject : firstQuoteWording(draft.subject), message: quote.hasPreviousQuoteEmail ? draft.body : firstQuoteWording(draft.body) }))
+      setQuoteEmailRich({ html: quote.hasPreviousQuoteEmail ? draft.bodyHtml : firstQuoteWording(draft.bodyHtml), document: null })
       setQuoteTemplateCanEdit(data.canEdit === true)
       setQuoteTemplateReset(key => key + 1)
     } catch (error) { setQuoteEmailAction({ busy: false, message: null, error: error instanceof Error ? error.message : 'Unable to load template.' }) }
@@ -771,7 +771,7 @@ export default function QuoteWorkflowEditor({
         <div className="mb-5 rounded-xl border border-green-200 bg-green-50 p-4">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <h3 className="font-semibold text-gray-900">{isAcceptedFinal ? 'Email revised accepted quote' : 'Email updated quote'}</h3>
+              <h3 className="font-semibold text-gray-900">{isAcceptedFinal ? 'Email revised accepted quote' : quote.hasPreviousQuoteEmail ? 'Email updated quote' : 'Email quote'}</h3>
               {isAcceptedFinal ? <p className="text-sm text-gray-600">Preview the email before sending. This sends the saved correction and keeps the quote accepted.</p> : null}
               <p className="mt-1 text-sm text-gray-600">Edit the subject and formatted message before previewing. Pricing, quote links and the terms PDF are added automatically. Nothing is sent until you choose Send final quote.</p>
             </div>

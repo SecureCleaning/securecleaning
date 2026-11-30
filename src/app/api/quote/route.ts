@@ -1,3 +1,4 @@
+import { writeAuditLog } from '@/lib/auditLog'
 import { allNumbersFinite, validPublicQuoteInput } from '@/lib/securityInput'
 import { createQuoteCapability, createQuoteBookingHandoffToken } from '@/lib/quoteBookingAccess'
 import { recordQuoteSmsRequest, recordRemoteQuoteEmail } from '@/lib/quoteSmsRequest'
@@ -209,6 +210,7 @@ export async function POST(request: NextRequest) {
     try {
       const providerMessageId = await sendQuoteEmail(quoteRef, inputs, result, displayPrice, validUntil.toISOString())
       emailSent = true
+      await writeAuditLog('quote', quoteRef, 'remote_quote_email_sent', { providerMessageId })
       if (quoteData?.id) {
         try {
           await recordRemoteQuoteEmail({ quoteRef, phone: inputs.phone, email: inputs.email, providerMessageId })

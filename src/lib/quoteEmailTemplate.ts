@@ -26,3 +26,10 @@ export function quoteEmailDraft(template: QuoteEmailTemplate, values: Record<str
     bodyDocument: null,
   }
 }
+
+/** Adapt legacy saved templates for a first send without changing the stored template. */
+export function firstQuoteWording(value: string) {
+  return value.replace(/updated Secure Cleaning quote/gi, 'Secure Cleaning quote')
+    .replace(/updated quote/gi, 'quote')
+    .replace(/updated price per visit/gi, 'price per visit')
+}

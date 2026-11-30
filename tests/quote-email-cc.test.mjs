@@ -270,7 +270,7 @@ function finalRouteFixture(kind, options = {}) {
   const { QuoteAgentEmailError } = recipientFixture()
   class EmailProviderRejectedError extends Error {}
   const finalDocument = { inputs, version: 2, displayPrice: { low: 100, high: 100 }, firmQuoteDraft: {} }
-  const quote = { id: 'quote-id', quoteRef: 'SC-TEST', inputs, workflowColumnsAvailable: true, finalDocument, firmQuoteDraft: { status: options.acceptedQuote ? 'accepted' : 'reviewed' }, status: options.acceptedQuote ? 'accepted' : 'pending', sentAt: options.alreadySent ? '2026-11-27' : null }
+  const quote = { id: 'quote-id', quoteRef: 'SC-TEST', inputs, workflowColumnsAvailable: true, finalDocument, firmQuoteDraft: { status: options.acceptedQuote ? 'accepted' : 'reviewed' }, status: options.acceptedQuote ? 'accepted' : 'pending', hasPreviousQuoteEmail: options.previousEmail === true, sentAt: options.alreadySent ? '2026-11-27' : null }
   const config = { assignees: [{ id: 'regional', name: 'Sample Agent', active: true }] }
   const exports = loadTs(kind === 'admin'
     ? 'src/app/api/admin/quotes/[ref]/send/route.ts'
@@ -378,6 +378,7 @@ async function publicQuoteFixture(options = {}) {
   const calls = []
   class ClientCrmError extends Error {}
   const { POST } = loadTs('src/app/api/quote/route.ts', {
+    '@/lib/auditLog': { writeAuditLog: async () => {} },
     '@/lib/securityInput': await import('../src/lib/securityInput.ts'),
     '@/lib/quoteSmsNotice': { QUOTE_SMS_NOTICE_VERSION: '2026-10-06' },
     '@/lib/quoteSmsRequest': {
@@ -684,3 +685,51 @@ for (const kind of ['admin', 'agent']) {
     }
   })
 }
+
+for (const isUpdate of [false, true]) {
+  test(`quote email uses consistent ${isUpdate ? 'updated' : 'first'} wording`, async () => {
+    const fixture = emailFixture()
+    await fixture.sendUpdatedQuoteEmail('SC-TEST', inputs, {low: 100, high: 100}, {isUpdate})
+    const payload = fixture.payloads[0]
+    if (isUpdate) {
+      assert.match(payload.subject, /Your updated Secure Cleaning quote/)
+      assert.match(payload.html, /Updated Quote/)
+      assert.match(payload.html, /Updated price per visit/)
+      assert.match(payload.html, /View Updated Quote/)
+    } else {
+      assert.equal(payload.subject, 'Your Secure Cleaning quote — SC-TEST')
+      assert.doesNotMatch(payload.html, /updated/i)
+      assert.match(payload.html, /Your Quote/)
+      assert.match(payload.html, /Price per visit/)
+      assert.match(payload.html, /View Quote/)
+    }
+  })
+}
+for (const kind of ['admin', 'agent']) {
+  test(`${kind} preview and send use server-recorded previous delivery`, async () => {
+    for (const previousEmail of [false,true]) for (const previewOnly of [false,true]) {
+      const fixture = finalRouteFixture(kind, { previousEmail, previewOnly })
+      assert.equal((await fixture.run()).status,200)
+      const call=fixture.calls.find(c=>Array.isArray(c)&&c[0]===(previewOnly?'preview':'send'))
+      assert.equal(call[4].isUpdate, previousEmail)
+    }
+  })
+}
+test('quote delivery history requires actual send evidence and fails closed on lookup errors', async () => {
+  const tables=['quote_send_attempts','quote_final_document_versions','quotes','sms_remote_quote_emails','admin_audit_log']
+  for (const evidence of [null,...tables]) {
+    const queried=[]
+    const {hasPreviousQuoteEmail}=loadTs('src/lib/quoteEmailHistory.ts', {
+      '@/lib/supabase':{getAdminSupabase:()=>({from:table=>{
+        const query={ select:()=>query,eq:()=>query,in:(_key,values)=>{assert.deepEqual([...values],['provider_accepted','finalized']);return query},not:()=>query,limit:()=>{queried.push(table);return Promise.resolve({data:table===evidence?[{id:1}]:[],error:null})} }
+        return query
+      }})}
+    })
+    assert.equal(await hasPreviousQuoteEmail('SC-TEST'),evidence!==null)
+    assert.deepEqual(queried,tables)
+  }
+  const {hasPreviousQuoteEmail}=loadTs('src/lib/quoteEmailHistory.ts', {
+    '@/lib/supabase':{getAdminSupabase:()=>({from:()=>{ const q={select:()=>q,eq:()=>q,in:()=>q,not:()=>q,limit:async()=>({data:null,error:new Error('Unavailable')})};return q }})}
+  })
+  await assert.rejects(hasPreviousQuoteEmail('SC-TEST'),/Unavailable/)
+})

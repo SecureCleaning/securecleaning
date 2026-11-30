@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { quoteEmailDraft, DEFAULT_QUOTE_EMAIL_TEMPLATE } from '../src/lib/quoteEmailTemplate.ts'
+import { quoteEmailDraft, DEFAULT_QUOTE_EMAIL_TEMPLATE, firstQuoteWording } from '../src/lib/quoteEmailTemplate.ts'
 process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co'
 process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'test'
 process.env.SUPABASE_SERVICE_ROLE_KEY = 'test'
@@ -21,4 +21,13 @@ test('quote template validates subject and message limits', () => {
 })
 test('agents cannot save global quote defaults', async () => {
  await assert.rejects(manageQuoteEmailTemplate({ role: 'agent' }, { action: 'quote-email-template.update' }), /owner or manager/)
+})
+
+test('first-send template adaptation removes legacy updated wording without mutating saved content', () => {
+ const template={...DEFAULT_QUOTE_EMAIL_TEMPLATE,bodyHtml:'<p>Your updated quote is ready.</p>'}
+ const original=JSON.stringify(template)
+ assert.equal(firstQuoteWording(template.subject),'Your Secure Cleaning quote - <<quote_ref>>')
+ assert.equal(firstQuoteWording(template.bodyHtml),'<p>Your quote is ready.</p>')
+ assert.equal(firstQuoteWording('Thank you for showing us around. Please call me.'),'Thank you for showing us around. Please call me.')
+ assert.equal(JSON.stringify(template),original)
 })

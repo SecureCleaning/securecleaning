@@ -1,3 +1,4 @@
+import { hasPreviousQuoteEmail } from '@/lib/quoteEmailHistory'
 import { allNumbersFinite, assertStoredDocumentBounded } from '@/lib/securityInput'
 import { canStaffAccessQuote } from '@/lib/quoteStaffAccess'
 import { resolveQuoteCapability } from '@/lib/quoteBookingAccess'
@@ -64,6 +65,7 @@ export type QuoteWorkflowRecord = {
   finalDocumentVersion?: number | null
   reviewedAt?: string | null
   reviewedBy?: QuoteWorkflowActor | null
+  hasPreviousQuoteEmail?: boolean
   sentAt?: string | null
   sentBy?: QuoteWorkflowActor | null
   sentTo?: string | null
@@ -148,7 +150,7 @@ export async function getQuoteWorkflowByRef(
 
   return {
     id: data.id, quoteRef: data.quote_ref, inputs: data.inputs as QuoteInputs, result: data.result as QuoteResult,
-    customerJourney,
+    customerJourney, hasPreviousQuoteEmail: await hasPreviousQuoteEmail(quoteRef),
     status: data.status, validUntil: data.valid_until, createdAt: data.created_at, updatedAt: data.updated_at, inspectionReport, firmQuoteDraft,
     workflowColumnsAvailable, finalDocument, finalDocumentVersion, reviewedAt, reviewedBy, sentAt, sentBy, sentTo, sentDocumentVariant,
   }
