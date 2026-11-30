@@ -1,7 +1,7 @@
 import type { FirmQuoteDisplayPrice, FirmQuoteDraft } from '@/lib/quoteWorkflow'
-import { getEffectiveRoomTaskCadence, getRoomScopeTaskSchedule, getRoomTypeConfigById } from '@/lib/roomTypeConfig'
+import { getRoomTypeConfigById } from '@/lib/roomTypeConfig'
 import type { QuoteRoomTypeConfig, RoomScopeTaskSchedule } from '@/lib/roomTypeConfig'
-import { getRoomScopeSelectedOptions } from '@/lib/scopeOfWorks'
+import { getCombinedRoomScopeTasks } from '@/lib/scopeOfWorks'
 import type { AdminRole } from '@/lib/staffAccounts'
 import type { QuoteInputs, QuoteResult } from '@/lib/types'
 
@@ -164,11 +164,10 @@ export function buildCleanerScopeSnapshot(document: ContractProductQuoteSnapshot
         quantity: Math.max(1, Math.round(Number(room.quantity) || 1)),
         size: Math.max(0, Number(room.size) || 0),
         floor: Math.max(1, Math.round(Number(room.floor) || 1)),
-        tasks: config ? getRoomScopeTaskSchedule(config, room.scopeTaskSelections, true).map((task) => ({
-          ...task,
-          cadence: getEffectiveRoomTaskCadence(task.cadence, document.inputs.frequency),
-        })) : [],
-        selectedOptions: getRoomScopeSelectedOptions(room, document.roomTypeConfig, document.inputs.frequency),
+        // Use the same selected, customised task list as the saved client scope.
+        // Extra-field tasks and mopping are included here once, not repeated below.
+        tasks: getCombinedRoomScopeTasks(room, document.roomTypeConfig, document.inputs.frequency),
+        selectedOptions: [],
       }
     }),
     selectedOptions: selectedOptions(document),

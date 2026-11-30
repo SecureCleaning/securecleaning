@@ -135,10 +135,9 @@ test('cleaner scope is a privacy-safe immutable projection of the reviewed final
   assert.equal(scope.rooms[0].description, 'Clean the presentation wall after each service.')
   assert.equal(scope.rooms[0].size, 60)
   assert.ok(scope.rooms[0].tasks.length > 0)
-  assert.deepEqual(scope.rooms[0].selectedOptions, [
-    'Bins: 1 — Every clean',
-    'Presentation screens: 2 — Every clean',
-  ])
+  assert.deepEqual(scope.rooms[0].selectedOptions, [])
+  assert.ok(scope.rooms[0].tasks.some(task => task.label === 'Bins'))
+  assert.ok(scope.rooms[0].tasks.some(task => task.label === 'Presentation screens (quantity: 2 per room)'))
   assert.deepEqual(scope.selectedOptions, ['High-touch disinfection'])
   assert.equal(isPublishableCleanerScope(scope), true)
   const serialized = JSON.stringify(scope)
@@ -469,4 +468,55 @@ test('broadcast templates are owner-managed while agents can edit a copied email
   assert.match(workspace, /Automatic jobs link for/)
   assert.match(migration, /CREATE TABLE IF NOT EXISTS cleaner_broadcast_templates/)
   assert.match(migration, /Service role full access - cleaner_broadcast_templates/)
+})
+
+const { getCombinedRoomScopeTasks } = await import('../src/lib/scopeOfWorks.ts')
+const { getRoomScopeTaskDefinitions } = await import('../src/lib/roomTypeConfig.ts')
+const { renderContractProductScopeDocument } = await import('../src/lib/contractProductScopeDocument.ts')
+
+test('product conversion preserves custom kitchen tasks, edits, selections, frequencies and quantities', () => {
+  const document = finalDocument()
+  document.inputs.frequency = '7x_week'
+  const type = document.roomTypeConfig.roomTypes.find(type => type.id === 'other')
+  const defaults = getRoomScopeTaskDefinitions(type)
+  const room = document.firmQuoteDraft.roomItems[0]
+  Object.assign(room, {
+    type: 'other', label: 'Kitchen Area', size: 10.5,
+    quoteTasks: [
+      { ...defaults[0], label: 'Vacuuming / sweeping' },
+      { id: 'splashback', label: 'Degrease, clean and polish stainless steel wall splashback', cadence: 'every_clean', price: 5, minutesPerSqm: 0, pricingMode: 'fixed', defaultSelected: true },
+      { id: 'not-selected', label: 'Do not include this task', cadence: 'every_clean', price: 1, minutesPerSqm: 0, pricingMode: 'fixed', defaultSelected: true },
+    ],
+    scopeTaskSelections: { splashback: true, 'not-selected': false },
+    scopeTaskCadences: { splashback: 'weekly' }, scopeTaskQuantities: { splashback: 3 },
+    excludedTaskIds: [defaults[1].id],
+  })
+  const original = JSON.stringify(document)
+  const scope = buildCleanerScopeSnapshot(document)
+  assert.deepEqual(scope.rooms[0].tasks, getCombinedRoomScopeTasks(room, document.roomTypeConfig, document.inputs.frequency))
+  const splash = scope.rooms[0].tasks.find(task => task.label.includes('stainless steel wall splashback'))
+  assert.deepEqual(splash, { label: 'Degrease, clean and polish stainless steel wall splashback (quantity: 3 per room)', cadence: 'weekly' })
+  assert.ok(scope.rooms[0].tasks.some(task => task.label === 'Vacuuming / sweeping'))
+  assert.ok(!scope.rooms[0].tasks.some(task => [defaults[1].label, 'Do not include this task'].includes(task.label)))
+  assert.equal(JSON.stringify(document), original)
+  const html = renderContractProductScopeDocument('C-TEST', scope, 'test')
+  assert.equal(html.split(splash.label).length - 1, 1)
+  assert.match(html, /Weekly/)
+  assert.equal(JSON.stringify(scope).includes('pricingMode'), false)
+  assert.equal(JSON.stringify(scope).includes('minutesPerSqm'), false)
+})
+
+test('product creation and refresh conversion carry separate mopping once and respect mopping off', () => {
+  for (const enabled of [true, false]) {
+    const document = finalDocument()
+    const room = document.firmQuoteDraft.roomItems[0]
+    Object.assign(room, { moppingRateCode: 'mopping', moppingEnabled: enabled })
+    const scope = buildCleanerScopeSnapshot(document)
+    assert.deepEqual(scope.rooms[0].tasks, getCombinedRoomScopeTasks(room, document.roomTypeConfig, document.inputs.frequency))
+    assert.equal(scope.rooms[0].tasks.filter(task => /mopping/i.test(task.label)).length, enabled ? 1 : 0)
+    assert.deepEqual(scope.rooms[0].selectedOptions, [])
+    assert.equal(scope.rooms[0].tasks.filter(task => /Presentation screens/.test(task.label)).length, 1)
+  }
+  const implementation = source('src/lib/contractProducts.ts')
+  assert.equal(implementation.split('const cleanerScopeSnapshot = buildCleanerScopeSnapshot(sourceSnapshot)').length - 1, 2)
 })
