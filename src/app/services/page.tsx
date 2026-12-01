@@ -152,6 +152,11 @@ export default async function ServicesPage() {
         </div>
       </section>
 
+      <section className="mx-auto max-w-5xl px-4 pb-12">
+        <h2 className="mb-2 text-2xl font-bold">Specialist deep cleans</h2>
+        <p className="mb-3 text-gray-700">For carpet steam cleaning, tile scrubbing or a scheduled specialist clean, request a multi-area quote from Commercial Deep Cleans.</p>
+        <a className="font-semibold text-green-800 underline" href="https://www.commercialdeepcleans.com.au/quote">Get a specialist deep-clean quote</a>
+      </section>
       <section className="py-16 text-white text-center" style={{ backgroundColor: '#22c55e' }}>
         <div className="max-w-2xl mx-auto px-4">
           <h2 className="text-3xl font-bold mb-4">{getContentValue(content, 'services.bottom_cta_title', 'Not sure which service you need?')}</h2>

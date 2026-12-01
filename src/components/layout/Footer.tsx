@@ -9,6 +9,7 @@ const serviceLinks = [
   { href: '/services#retail', label: 'Retail Cleaning' },
   { href: '/services#gym', label: 'Gym Cleaning' },
   { href: '/services#sports_facility', label: 'Sports Facilities Cleaning' },
+  { href: 'https://www.commercialdeepcleans.com.au/quote', label: 'Specialist deep cleans' },
 ]
 
 const cityLinks = [

@@ -21,6 +21,7 @@ export type AgentCalendarEvent = {
   opportunityId?: string
   saleId?: string
   bookingRef?: string
+  deepCleanRequestId?: string
   title: string
   startsAt: string
   endsAt: string
@@ -380,7 +381,7 @@ export async function getAgentCalendarEvents(
 
   const events = [
     ...deepCleans.map((r): AgentCalendarEvent => ({
-      id: 'deep-clean-' + r.id, kind: 'booking', title: 'Commercial Deep Cleans inspection',
+      id: 'deep-clean-' + r.id, deepCleanRequestId: r.id, kind: 'booking', title: 'Commercial Deep Cleans inspection',
       startsAt: r.start.toISOString(), endsAt: r.end.toISOString(),
       description: 'Manage this appointment in the Commercial Deep Cleans staff queue.',
     })),
