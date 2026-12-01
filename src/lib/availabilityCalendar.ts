@@ -36,6 +36,7 @@ type BookingCalendarRow = {
   opportunity_id?: string | null
   booking_ref: string
   status: string
+  inspection_status?: string | null
   assigned_operator_id?: string | null
   created_at?: string | null
   inputs?: BookingInputs
@@ -215,6 +216,17 @@ export function excludePublicHolidaysFromAvailability(
   })
 }
 
+function bookingInspectionLabel(booking: BookingCalendarRow): string {
+  // Booking status tracks the wider job; a confirmed inspection can still
+  // belong to a pending booking. Match the appointment's confirmation source.
+  if (booking.inspection_status === 'cancelled' || booking.status === 'cancelled') return 'Cancelled inspection'
+  if (booking.inspection_status === 'completed') return 'Completed inspection'
+  const source = booking.inputs?.inspectionBookingSource
+  if (source === 'partner_request') return 'Awaiting approval'
+  if (source === 'partner' || source === 'crm_manual') return 'Confirmed inspection'
+  return booking.status === 'pending' ? 'Awaiting confirmation' : booking.status.replace(/_/g, ' ')
+}
+
 export function buildBookingEvents(
   bookings: BookingCalendarRow[],
   rangeStart: Date,
@@ -246,7 +258,7 @@ export function buildBookingEvents(
         title: inputs.suburb || inputs.businessName || 'Inspection appointment',
         startsAt: toIso(start),
         endsAt: toIso(end),
-        subtitle: booking.status.replace(/_/g, ' '),
+        subtitle: bookingInspectionLabel(booking),
         description: details.map((item) => `${item.label}: ${item.value}`).join('\n'),
         location,
         details,
@@ -297,7 +309,7 @@ export async function getAgentBookingsForCalendar(config: AvailabilityConfig, as
   const db = getAdminSupabase()
   const { data, error } = await db
     .from('bookings')
-    .select('booking_ref, opportunity_id, status, created_at, inputs, assigned_operator_id')
+    .select('booking_ref, opportunity_id, status, inspection_status, created_at, inputs, assigned_operator_id')
     .in('status', ['pending', 'confirmed', 'in_progress'])
     .order('created_at', { ascending: false })
     .limit(200)
