@@ -320,6 +320,7 @@ export default function AgentCalendarPanel({
               </div>
               <button type="button" onClick={() => setSelectedEvent(null)} className="text-sm font-semibold text-gray-500 hover:text-gray-900">Close</button>
             </div>
+            {selectedEvent.deepCleanRequestId ? <a className="mt-4 inline-block font-semibold text-green-800 underline" href={`https://www.commercialdeepcleans.com.au/admin?view=inspections&id=${encodeURIComponent(selectedEvent.deepCleanRequestId)}`}>Open deep-clean inspection</a> : null}
             {selectedEvent.details?.length ? (
               <dl className="mt-5 space-y-3">
                 {selectedEvent.details.map((detail) => <div key={`${detail.label}-${detail.value}`}><dt className="text-xs font-semibold uppercase tracking-wide text-gray-500">{detail.label}</dt><dd className="mt-0.5 text-sm text-gray-900">{detail.value}</dd></div>)}
