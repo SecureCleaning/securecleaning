@@ -45,6 +45,15 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ suggestions: [], availableDates: [], zoneMatched: false, matchMethod: 'none', matchedZoneNames: [] })
   }
 
+  if (searchParams.get('purpose') === 'deep-clean-confirmation') {
+    try {
+      const { deepCleanConfirmationTimes } = await import('@/lib/partnerBookingAvailability')
+      return NextResponse.json(await deepCleanConfirmationTimes(city, suburb, postcode, preferredDate), { headers: { 'Cache-Control': 'private, no-store' } })
+    } catch {
+      return NextResponse.json({ error: 'Shared calendar could not be checked.' }, { status: 503 })
+    }
+  }
+
   const availability = await getAvailabilityCalendar(
     { address, suburb, postcode, latitude, longitude },
     city,

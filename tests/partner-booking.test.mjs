@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
@@ -57,6 +58,7 @@ test('telemarketing menu upgrades saved layouts and stays owner-only',()=>{
  for(const role of ['owner','manager','agent','staff','viewer']) assert.equal(menus.menuDestinations('admin',role).some(x=>x.id==='telemarketing'),role==='owner')
 })
 function moduleWithMocks(path,mocks,globals={}) {
+ if(path === "src/lib/partnerBookingAvailability.ts") mocks={"node:crypto":{createHash},"./deepCleanCalendar":{loadDeepCleanReservations:async()=>[]},...mocks}
  const code=ts.transpileModule(readFileSync(new URL(`../${path}`,import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
  const exports={};vm.runInNewContext(code,{exports,Buffer,Date,console,process:{env:{}},...globals,require(name){if(name==='server-only')return {};if(!(name in mocks))throw new Error(`Unexpected dependency ${name}`);return mocks[name]}});return exports
 }
@@ -177,4 +179,19 @@ test('partner advertised slots block public holidays and fail closed when holida
  assert.equal(result.public.next.date,'2026-11-16')
  const failed=moduleWithMocks('src/lib/partnerBookingAvailability.ts',{...dependencies,'./publicHolidays':{getRequiredPublicHolidayPeriods:async()=>{throw new Error('Public holiday availability could not be checked.')},publicHolidaysToAvailabilityBlocks:publicHolidayHelpers.publicHolidaysToAvailabilityBlocks}},{Date:class extends Date {static now(){return Date.parse('2026-11-06T01:00:00Z')}}})
  await assert.rejects(()=>failed.partnerAvailability(company,{city:'melbourne',suburb:'Melbourne',postcode:'3000',date:'2026-11-09'}),/could not be checked/)
+})
+
+test('deep-clean confirmation observes held agent time and returns only the selected region and configuration revision',async()=>{
+ const raw=config(), day='2026-11-09'
+ const values={availability_private_config:{data:{content:JSON.stringify(raw)}},bookings:{data:[]},contract_sale_inspections:{data:[]},admin_staff_accounts:{data:[]}}
+ const mod=moduleWithMocks('src/lib/partnerBookingAvailability.ts',{
+  './deepCleanCalendar':{loadDeepCleanReservations:async()=>[{assigneeId:'a',start:new Date('2026-11-08T23:00:00Z'),end:new Date('2026-11-08T23:10:00Z')}]},
+  'googleapis':{google:{}},'./googleCalendar':{},'./supabase':{getAdminSupabase:()=>dbFixture(values)},
+  './availability':{mergeAvailabilityConfig,matchServiceZones,getAvailabilitySuggestionsForConfig},'./calendarInvite':dates,'./partnerAppointmentPolicy':proposalPolicy,
+  './partnerBookingDates':partnerDates,'./partnerBookingPolicy':{...policy,localDate:()=> '2026-11-06'},'./publicHolidays':noPublicHolidays})
+ const times=await mod.deepCleanConfirmationTimes('melbourne','Melbourne','3000',day)
+ assert.equal(times.suggestions.length,1)
+ assert.equal(times.suggestions[0].assigneeId,'b')
+ assert.match(times.calendarRevision,/^[a-f0-9]{64}$/)
+ assert.doesNotMatch(JSON.stringify(times),/calendarId|secret-a|secret-b/)
 })

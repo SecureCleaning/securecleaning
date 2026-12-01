@@ -51,6 +51,7 @@ function fixture() {
     }
     assert.ok(!init.method || init.method === 'GET', `Unexpected mutation: ${table}`)
     if (table === 'admin_staff_accounts') return url.searchParams.has('id') ? testAccountResponse(input) : json([])
+    if (table === 'deep_clean_inspection_times') return json([])
     if (table === 'bookings') return json(bookings)
     if (table === 'owner_operators' || table === 'calendar_public_holidays') return json([])
     throw new Error(`Unexpected fixture request: ${table}`)

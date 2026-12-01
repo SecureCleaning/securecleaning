@@ -1,4 +1,6 @@
 import 'server-only'
+import { createHash } from 'node:crypto'
+import { loadDeepCleanReservations } from './deepCleanCalendar'
 import { google } from 'googleapis'
 import { getCalendarClient } from './googleCalendar'
 import { getAdminSupabase } from './supabase'
@@ -22,13 +24,14 @@ export async function loadPartnerBusy(config: AvailabilityConfig, city: City, fr
   const db = getAdminSupabase(), zone = getCityTimeZone(city)
   const start = getDateTimeInTimeZone(addDays(from, -1), '00:00', zone).toISOString()
   const end = getDateTimeInTimeZone(addDays(until, 2), '00:00', zone).toISOString()
-  const [bookings, inspections, staff] = await Promise.all([
+  const [bookings, inspections, staff, deepCleans] = await Promise.all([
     db.from('bookings').select('id, inputs, status, inspection_status, inspection_scheduled_for').gte('inspection_scheduled_for', start).lt('inspection_scheduled_for', end).limit(1001),
     db.from('contract_sale_inspections').select('starts_at, duration_minutes, scheduled_by_staff_id, status').gte('starts_at', start).lt('starts_at', end).in('status', ['scheduled', 'completed']).limit(1001),
     db.from('admin_staff_accounts').select('id, availability_assignee_id').in('availability_assignee_id', config.assignees.map(a => a.id)),
+    loadDeepCleanReservations(new Date(start), new Date(end)),
   ])
   if (bookings.error || inspections.error || staff.error || (bookings.data?.length ?? 0) > 1000 || (inspections.data?.length ?? 0) > 1000) throw new PartnerError('Availability could not be checked. Please try again shortly.', 503)
-  const busy: PartnerBusy[] = []
+  const busy: PartnerBusy[] = [...deepCleans]
   for (const row of bookings.data ?? []) {
     if (row.status === 'cancelled' || row.inspection_status === 'cancelled') continue
     const start = new Date(row.inspection_scheduled_for)
@@ -103,4 +106,27 @@ export async function partnerAvailability(company: PartnerCompany, input: Record
   })
   return { public: { days, next, requestAgent: proposalAgent(source.config, company, input)?.name ?? null, weekStart: week.weekStart, previousWeek: week.previousWeek, nextWeek: week.nextWeek, minDate: firstDate, maxDate: horizon, timeZone: getCityTimeZone(location.city), calendars: config.assignees.map(a => ({ name: a.name })), zoneMatched: zones.length > 0 },
     config, content: source.content, location, suggestions: suggestions(anchor, true) }
+}
+
+// The staff confirmation checks the current configuration, holidays, CRM bookings,
+// sale inspections and connected calendars for the selected day.
+export async function deepCleanConfirmationTimes(city: City, suburb: string, postcode: string, date: string) {
+  const today = localDate(city)
+  const empty = { zoneMatched: false, availableDates: [] as string[], suggestions: [] }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+      new Date(date).toISOString().slice(0, 10) !== date || date <= today || date > addDays(today, 90)) return empty
+  const { config, content } = await loadPartnerConfig()
+  const zones = matchServiceZones({ suburb, postcode }, city, config.zones).zones
+  if (!zones.length) return empty
+  const regional = { ...config, assignees: config.assignees.filter(a => a.active && a.city === city) }
+  const zone = getCityTimeZone(city)
+  const [busy, holidays] = await Promise.all([
+    loadPartnerBusy(regional, city, date, date),
+    getRequiredPublicHolidayPeriods(city, getDateTimeInTimeZone(date, '00:00', zone), getDateTimeInTimeZone(addDays(date, 1), '00:00', zone)),
+  ])
+  const blocks = publicHolidaysToAvailabilityBlocks(holidays, regional.assignees.map(a => a.id))
+  const suggestions = getAvailabilitySuggestionsForConfig({ ...regional, oneOffBlocks: [...regional.oneOffBlocks, ...blocks] }, zones, city, date, busy)
+    .map(({ slotId, startTime, endTime, assigneeId, assigneeName }) => ({ slotId, startTime, endTime, assigneeId, assigneeName }))
+  return { zoneMatched: true, availableDates: suggestions.length ? [date] : [], suggestions,
+    calendarRevision: createHash('sha256').update(content).digest('hex') }
 }

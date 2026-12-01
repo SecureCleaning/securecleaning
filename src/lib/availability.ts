@@ -1,3 +1,4 @@
+import { loadDeepCleanReservations } from './deepCleanCalendar'
 import { validOneOffWindow, oneOffWeekday } from './oneOffAvailability'
 import { usesMelbournePriority, prioritizeAppointmentSuggestions, compareBookingPriority } from './availabilityPriority'
 import { getAdminSupabase } from '@/lib/supabase'
@@ -829,10 +830,12 @@ export async function getAvailabilityCalendar(
   const holidayRangeStart = getDateTimeInTimeZone(firstCalendarDate, '00:00', getCityTimeZone(city))
   const holidayRangeEnd = new Date(holidayRangeStart)
   holidayRangeEnd.setUTCDate(holidayRangeEnd.getUTCDate() + daysToShow)
-  const [reservations, publicHolidays] = await Promise.all([
+  const [bookings, deepCleans, publicHolidays] = await Promise.all([
     getReservedInspections(city, firstCalendarDate, daysToShow),
+    loadDeepCleanReservations(holidayRangeStart, holidayRangeEnd),
     getRequiredPublicHolidayPeriods(city, holidayRangeStart, holidayRangeEnd),
   ])
+  const reservations = [...bookings, ...deepCleans]
   const cityAssigneeIds = config.assignees
     .filter((assignee) => assignee.active && assignee.city === city)
     .map((assignee) => assignee.id)

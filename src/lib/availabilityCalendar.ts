@@ -1,3 +1,4 @@
+import { loadDeepCleanReservations } from './deepCleanCalendar'
 import { validOneOffWindow } from './oneOffAvailability'
 import { getBookingEventWindow, getCityTimeZone, getDateTimeInTimeZone } from '@/lib/calendarInvite'
 import { getAdminSupabase } from '@/lib/supabase'
@@ -364,10 +365,11 @@ export async function getAgentCalendarEvents(
   const weeklySlots = config.weeklySlots.filter((slot) => slot.assigneeId === assignee.id && slot.active)
   const oneOffBlocks = config.oneOffBlocks.filter((block) => block.assigneeId === assignee.id && block.active)
   const zones = config.zones.filter((zone) => zone.city === assignee.city)
-  const [bookings, saleInspections, publicHolidays] = await Promise.all([
+  const [bookings, saleInspections, publicHolidays, deepCleans] = await Promise.all([
     getAgentBookingsForCalendar(config, assignee),
     getAgentContractSaleInspectionsForCalendar(assignee),
     getPublicHolidayPeriods(assignee.city, range.start, range.end),
+    loadDeepCleanReservations(range.start, range.end, assignee.id),
   ])
   const availabilityEvents = includeAvailability
     ? excludePublicHolidaysFromAvailability(
@@ -377,6 +379,11 @@ export async function getAgentCalendarEvents(
     : []
 
   const events = [
+    ...deepCleans.map((r): AgentCalendarEvent => ({
+      id: 'deep-clean-' + r.id, kind: 'booking', title: 'Commercial Deep Cleans inspection',
+      startsAt: r.start.toISOString(), endsAt: r.end.toISOString(),
+      description: 'Manage this appointment in the Commercial Deep Cleans staff queue.',
+    })),
     ...buildBookingEvents(bookings, range.start, range.end),
     ...buildContractSaleInspectionEvents(saleInspections, range.start, range.end),
     ...buildBlockEvents(oneOffBlocks, range.start, range.end),
