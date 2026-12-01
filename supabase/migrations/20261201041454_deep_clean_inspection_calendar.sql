@@ -1,5 +1,8 @@
 -- Deep Cleans owns its request and schedule decisions. The shared calendar only
 -- needs the agent and time. Existing appointments and CRM records are untouched.
+create schema if not exists commercial_deep_cleans;
+revoke all on schema commercial_deep_cleans from public,anon,authenticated;
+
 create table public.deep_clean_inspection_times (
   request_id uuid primary key,
   assignee_id text not null check (length(assignee_id) between 1 and 200),
@@ -76,7 +79,7 @@ begin
     if city is null or length(coalesce(p_slot->>'id',''))<>43 or coalesce(p_slot->>'date','') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
       or coalesce(p_slot->>'start','') !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' or coalesce(p_slot->>'end','') !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' then raise invalid_parameter_value; end if;
     select value into profile from jsonb_array_elements(config_text::jsonb->'assignees')
-      where value->>'id'=agent and value->>'city'=city and value->>'active'='true';
+      where value->>'id'=agent and value->>'city'=city and coalesce(value->>'active','true')='true';
     if profile is null then raise exception 'Regional agent unavailable' using errcode='P0409'; end if;
     tz := case city when 'brisbane' then 'Australia/Brisbane' when 'melbourne' then 'Australia/Melbourne' else 'Australia/Sydney' end;
     slot_date := (p_slot->>'date')::date;
