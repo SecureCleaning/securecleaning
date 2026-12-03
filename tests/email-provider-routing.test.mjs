@@ -12,7 +12,7 @@ vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/lib/calendarI
 const email = {}
 vm.runInNewContext(source, {
   exports: email,
-  require: name => name === 'resend' ? require('resend') : name === './siteUrl' ? { getSiteUrl: () => 'https://example.test' } : name === './inspectionSms' ? { bookingSmsSnapshot: () => ({}), recordInspectionEmailSms: async () => {} } : name === './calendarInvite' ? calendar : name === '@/lib/htmlEscape' ? { escapeHtml: value => String(value ?? '') } : {},
+  require: name => name === 'resend' ? require('resend') : name === './siteUrl' ? { getSiteUrl: () => 'https://example.test' } : name === './inspectionSms' ? { bookingSmsSnapshot: () => ({}), recordInspectionEmailSms: async () => {} } : name === './calendarInvite' ? calendar : name === './availability' ? { getAvailabilityConfig: async () => ({}), getAvailabilityAssignee: (_, id) => ({ email: `${id}@example.test` }) } : name === '@/lib/htmlEscape' ? { escapeHtml: value => String(value ?? '') } : {},
   Buffer, Headers,
   process: { env: { RESEND_API_KEY: 're_synthetic_test_key' } }, console,
 })
@@ -79,8 +79,52 @@ test('booking email attachment survives provider Base64 decoding with correct ca
     assert.doesNotMatch(decoded, /TEST ONLY|Notes:/)
     assert.doesNotMatch(sent[0].html, /TEST ONLY|Internal appointment notes/)
     assert.match(sent[1].html, /Internal appointment notes:<\/strong><br>TEST ONLY/)
+    assert.match(sent[0].subject, /Site Inspection Request Received/)
+    assert.match(sent[0].html, /Our team reviews your inspection request/)
+    assert.match(sent[0].html, /calendar invite is provisional until we confirm it/)
+    assert.doesNotMatch(sent[0].html, /Your site inspection is confirmed|Confirmed inspection date/)
+    assert.match(decoded.replace(/\r\n[ \t]/g, ''), /This is a provisional inspection appointment/)
   } finally { globalThis.fetch = saved }
 })
+
+for (const inspectionBookingSource of ['crm_manual', 'partner']) {
+  test(`${inspectionBookingSource} confirmation explains the visit and emailed quote in both email and calendar`, async () => {
+    const saved = globalThis.fetch
+    const sent = []
+    try {
+      globalThis.fetch = async (_, options) => { sent.push(JSON.parse(options.body)); return new Response('{"id":"test"}', { headers: { 'Content-Type': 'application/json' } }) }
+      await email.sendBookingConfirmationEmail('BK-CONFIRMED', {
+        city: 'sydney', businessName: 'Example Company', contactName: 'Casey', email: 'client@example.test', phone: '0400000000',
+        address: '10 Example Street', suburb: 'Sydney', postcode: '2000', frequency: 'weekly', timePreference: 'after_hours',
+        preferredStartDate: '2026-12-03', preferredInspectionStartTime: '14:00', preferredInspectionEndTime: '15:00',
+        preferredInspectionSlotLabel: 'Thursday 3 December 2026, 2:00 pm-3:00 pm', preferredInspectionAssigneeId: 'assigned-agent',
+        inspectionBookingSource, notes: 'PRIVATE STAFF NOTE',
+      })
+      assert.equal(sent.length, 2)
+      const client = sent[0]
+      const invitation = Buffer.from(client.attachments[0].content, 'base64').toString('utf8').replace(/\r\n[ \t]/g, '').replace(/\\,/g, ',')
+      assert.match(client.subject, /Site Inspection Confirmed/)
+      assert.equal(client.to, 'client@example.test')
+      assert.equal(client.reply_to, 'assigned-agent@example.test')
+      assert.match(client.html, /Appointment details/)
+      assert.match(client.html, /Confirmed inspection date: 2026-12-03/)
+      assert.match(client.html, /Confirmed inspection time: Thursday 3 December 2026, 2:00 pm-3:00 pm/)
+      for (const content of [client.html, invitation]) {
+        assert.match(content, /A member of the Secure Cleaning team will attend your premises/)
+        assert.match(content, /After the visit, we will prepare your quote and scope of works and email them to you for review/)
+        assert.doesNotMatch(content, /Our team reviews your inspection request|A site inspection is arranged|provisional|PRIVATE STAFF NOTE/)
+      }
+      assert.doesNotMatch(client.html, /Preferred inspection date|Inspection Request Reference/)
+      assert.match(client.html, /reply to this email if you need to change the appointment/)
+      assert.match(invitation, /UID:bk-confirmed@securecleaning\.com\.au/)
+      assert.match(invitation, /DTSTART:20261203T030000Z/)
+      assert.match(invitation, /DTEND:20261203T040000Z/)
+      assert.match(invitation, /STATUS:CONFIRMED/)
+      assert.match(sent[1].html, /PRIVATE STAFF NOTE/)
+      assert.deepEqual(sent[1].to, ['info@securecleaning.com.au', 'assigned-agent@example.test'])
+    } finally { globalThis.fetch = saved }
+  })
+}
 
 
 test('SDK network failures are uncertain rather than definitive rejections', async () => {

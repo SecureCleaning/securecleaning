@@ -413,34 +413,41 @@ export async function sendBookingConfirmationEmail(
         </div>
         <div style="padding: 32px 24px;">
           <p>Hi ${escapeHtml(inputs.contactName)},</p>
-          <p>${staffConfirmed ? 'Your Secure Cleaning site inspection has been scheduled for the confirmed date and time below.' : "Your site inspection request has been received. We'll be in touch shortly to confirm the inspection details, scope, and next steps."}</p>
+          <p>${staffConfirmed ? 'Your site inspection is confirmed. A member of the Secure Cleaning team will attend your premises at the date and time below.' : "Your site inspection request has been received. We'll be in touch shortly to confirm the inspection details, scope, and next steps."}</p>
           
           <div style="background: #f0fdf4; border: 1px solid #86efac; border-radius: 8px; padding: 24px; margin: 24px 0;">
-            <h2 style="color: #1a2744; margin: 0 0 8px;">Inspection Request Reference: ${bookingRef}</h2>
+            <h2 style="color: #1a2744; margin: 0 0 8px;">${staffConfirmed ? 'Appointment details' : 'Inspection Request Reference: ' + escapeHtml(bookingRef)}</h2>
             <p style="color: #334155; margin: 0;">
+              ${staffConfirmed ? `Appointment reference: ${escapeHtml(bookingRef)}<br>` : ''}
               ${escapeHtml(businessLabel)}<br>
               ${escapeHtml(inputs.address)}, ${escapeHtml(inputs.suburb)} ${escapeHtml(inputs.postcode)}, ${cityLabel}<br>
               Cleaning frequency: ${escapeHtml(inputs.frequency.replace(/_/g, ' '))}<br>
-              Preferred inspection date: ${escapeHtml(inputs.preferredStartDate)}<br>
+              ${staffConfirmed ? 'Confirmed inspection date' : 'Preferred inspection date'}: ${escapeHtml(inputs.preferredStartDate)}<br>
               Cleaning time preference: ${escapeHtml(inputs.timePreference.replace(/_/g, ' '))}${selectedInspectionWindow ? `<br>${staffConfirmed ? 'Confirmed inspection time' : 'Provisional inspection time'}: ${escapeHtml(selectedInspectionWindow)}` : ''}
             </p>
           </div>
 
           <p style="background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a; border-radius: 8px; padding: 14px 16px; margin: 24px 0;">
             ${staffConfirmed
-              ? 'This time has been booked directly by our team. The attached calendar invitation contains the confirmed appointment details.'
+              ? 'Please add the attached invitation to your calendar and ensure someone is available to provide access to the areas to be cleaned.'
               : 'We have selected the earliest available inspection time within the published inspection window. Travel time between inspection appointments is reserved. We will confirm the exact inspection time as soon as possible. The attached calendar invite is provisional until we confirm it.'}
           </p>
 
           <h3 style="color: #1a2744;">What happens next?</h3>
           <ol style="color: #334155; line-height: 2;">
+            ${staffConfirmed ? `
+            <li>At the appointment, we will walk through your premises with you and discuss your cleaning requirements.</li>
+            <li>After the visit, we will prepare your quote and scope of works and email them to you for review.</li>
+            <li>You can review the quote and let us know if you would like to proceed or discuss any changes.</li>
+            ` : `
             <li>Our team reviews your inspection request</li>
             <li>A site inspection is arranged</li>
             <li>We confirm the final scope, requirements, and pricing after inspection</li>
             <li>If you would like to proceed, we schedule commencement around your preferred date</li>
+            `}
           </ol>
 
-          <p>Questions? Reply to this email or call us.</p>
+          <p>${staffConfirmed ? 'Please reply to this email if you need to change the appointment or share access instructions.' : 'Questions? Reply to this email or call us.'}</p>
         </div>
         <div style="background: #f1f5f9; padding: 16px; text-align: center; color: #64748b; font-size: 12px;">
           Secure Cleaning | Melbourne & Sydney

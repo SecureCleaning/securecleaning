@@ -115,7 +115,7 @@ export function buildBookingInviteIcs(bookingRef: string, inputs: BookingInputs,
     `Time preference: ${inputs.timePreference.replace(/_/g, ' ')}`,
     '',
     staffConfirmed
-      ? 'This inspection time was confirmed directly by Secure Cleaning staff.'
+      ? 'Your site inspection is confirmed. A member of the Secure Cleaning team will attend your premises to walk through the areas to be cleaned and discuss your cleaning requirements.\n\nAfter the visit, we will prepare your quote and scope of works and email them to you for review.\n\nPlease ensure someone is available to provide access. To change the appointment or share access instructions, reply to your confirmation email.'
       : 'This is a provisional inspection appointment selected within the published appointment window. Travel time between inspection appointments is reserved. Secure Cleaning will confirm the exact inspection time as soon as possible.',
   ].join('\n')
 

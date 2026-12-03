@@ -112,6 +112,7 @@ export type CrmInternalNote = {
 }
 
 export type CrmEmailTemplate = {
+  smsNotification?: string | null
   followUpDays: number | null
   followUpNote: string
   id: string
@@ -132,6 +133,7 @@ export type CrmEmailTemplate = {
 }
 
 export type CrmCommunication = {
+  sms?: { status: string; reason: string | null; message: string; mobile: string } | null
   followUpToId: string | null
   id: string
   opportunityId: string
@@ -287,6 +289,7 @@ async function getAllowedCrmSenders(actor: ClientCrmActor): Promise<CrmSenderOpt
 
 function mapTemplate(row: Record<string, unknown>): CrmEmailTemplate {
   return {
+    smsNotification: typeof row.sms_notification === 'string' ? row.sms_notification : null,
     followUpDays: typeof row.follow_up_days === 'number' ? row.follow_up_days : null,
     followUpNote: String(row.follow_up_note ?? ''),
     id: String(row.id),
@@ -358,7 +361,7 @@ export async function getClientCrmWorkspace(actor: ClientCrmActor, followUpsOnly
   const [opportunitiesResult, templatesResult, agents, senders] = await Promise.all([
     readOpportunities(),
     db.from('crm_email_templates')
-      .select('id, name, description, category, purpose, visibility, status, subject, body, body_html, body_document, follow_up_days, follow_up_note, current_version, created_by_staff_id, updated_at')
+      .select('id, name, description, category, purpose, visibility, status, subject, body, body_html, body_document, follow_up_days, follow_up_note, sms_notification, current_version, created_by_staff_id, updated_at')
       .neq('status', 'archived')
       .order('name', { ascending: true }),
     getAllowedCrmAgents(actor),
@@ -531,9 +534,18 @@ export async function getClientCrmWorkspace(actor: ClientCrmActor, followUpsOnly
       summary,
     ])
   }
+  const smsHistory = opportunityIds.length > 0 ? await db.from('sms_jobs')
+    .select('crm_communication_id,status,reason,message,template,mobile').eq('purpose', 'purchased_lead_first_outreach')
+    .in('entity_ref', opportunityIds) : { data: [], error: null }
+  if (smsHistory.error) throw smsHistory.error
+  const smsByCommunication = new Map((smsHistory.data ?? []).map(job => [job.crm_communication_id, {
+    status: String(job.status), reason: job.reason ? String(job.reason) : null,
+    message: String(job.message || job.template || ''), mobile: String(job.mobile || ''),
+  }]))
   const communicationsByOpportunity = new Map<string, CrmCommunication[]>()
   for (const row of (emails.data ?? []) as Array<Record<string, unknown>>) {
     const item = mapCommunication(row)
+    item.sms = smsByCommunication.get(item.id) ?? null
     communicationsByOpportunity.set(item.opportunityId, [...(communicationsByOpportunity.get(item.opportunityId) ?? []), item])
   }
   const quotesById = new Map((quotes.data ?? []).map((row) => [String(row.id), row]))

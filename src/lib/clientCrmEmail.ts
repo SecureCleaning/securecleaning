@@ -1,3 +1,4 @@
+import { OUTREACH_SMS_KIND, prepareOutreachSms } from './crmOutreachSms'
 import { getCrmQuoteSend } from '@/lib/crmQuoteActivity'
 import { buildCrmQuoteAttachment } from '@/lib/crmQuoteAttachment'
 import { getCrmQuoteEmailText } from '@/lib/crmEmailArchiveText'
@@ -157,7 +158,7 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
 
   const db = getAdminSupabase()
   const { data: opportunity, error: opportunityError } = await db.from('crm_opportunities')
-    .select('id, organisation_id, primary_contact_id, site_id, assigned_staff_id')
+    .select('id, organisation_id, primary_contact_id, site_id, assigned_staff_id, stage')
     .eq('id', opportunityId)
     .maybeSingle()
   if (opportunityError) throw opportunityError
@@ -250,10 +251,11 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
   }
   const purpose = 'marketing' as const
   let templateVersion: number | null = null
+  let smsNotification: string | null = null
   let templateAttachments: CrmTemplateDocumentRecord[] = []
   if (templateId) {
     const { data: template, error: templateError } = await db.from('crm_email_templates')
-      .select('id, visibility, status, created_by_staff_id, current_version')
+      .select('id, visibility, status, created_by_staff_id, current_version, sms_notification')
       .eq('id', templateId)
       .maybeSingle()
     if (templateError) throw templateError
@@ -262,6 +264,7 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
     if (actor.role === 'agent' && template.status !== 'published' && template.created_by_staff_id !== actor.id) {
       throw new ClientCrmError('Email template not found.', 404)
     }
+    smsNotification = template.sms_notification ?? null
     templateVersion = Number(template.current_version ?? 1)
     templateAttachments = await getCrmTemplateDocumentsForVersion(templateId, templateVersion)
   }
@@ -318,6 +321,12 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
   const attachmentNote = attachment ? `Attached quote: ${attachment.quoteRef}, sent version ${attachment.version} (${attachment.filename}).` : ''
   const finalHtml = buildClientCrmHtml({ bodyHtml: content.html + (attachmentNote ? textToHtml(attachmentNote) : ''), signature, sourceExplanation, unsubscribeUrl, originalHtml: originalQuote.html })
   const finalText = `${content.text}${attachmentNote ? `\n\n${attachmentNote}` : ''}\n\n${signature}${originalQuote.text}\n\n${footer}`
+  const outreachSms = smsNotification === OUTREACH_SMS_KIND ? await prepareOutreachSms({
+    opportunityId: opportunity.id, phone: String(contact.phone || ''), city,
+    contactBasis: String(intake.contact_basis || ''), followUp: Boolean(followUpToId || followUpQuoteSendId),
+    active: !['won', 'lost', 'cancelled'].includes(String(opportunity.stage)),
+    permissionConfirmed: input.smsPermissionConfirmed === true, actorId: actor.id,
+  }) : null
   const previewFingerprint = richEmailFingerprint({
     subject,
     html: finalHtml,
@@ -332,6 +341,7 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
       quoteAttachmentSendId,
       attachment?.sha256,
       templateAttachments.map((document) => [document.id, document.sha256]),
+      outreachSms,
     ]),
   })
 
@@ -361,6 +371,7 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
     attachment,
     templateAttachments,
     warnings,
+    outreachSms,
   }
 }
 
@@ -385,7 +396,11 @@ export async function previewClientCrmEmail(actor: ClientCrmActor, input: Record
     html: prepared.finalHtml,
     text: prepared.finalText,
     previewFingerprint: prepared.previewFingerprint,
-    warnings: prepared.warnings,
+    warnings: [...prepared.warnings, ...(prepared.outreachSms ? [
+      prepared.outreachSms.preview.status,
+      `SMS${prepared.outreachSms.preview.mobile ? ` to +${prepared.outreachSms.preview.mobile}` : ''}: ${prepared.outreachSms.preview.message}`,
+    ] : [])],
+    sms: prepared.outreachSms?.preview ?? null,
     attachments,
   }
 }
@@ -497,6 +512,7 @@ export async function sendClientCrmEmail(actor: ClientCrmActor, input: Record<st
     final_html_snapshot: finalHtml,
     final_text_snapshot: finalText,
     attachment_snapshot: attachmentSnapshot,
+    outreach_sms_snapshot: prepared.outreachSms?.snapshot ?? null,
   }).eq('id', communicationId).eq('status', 'sending')
   if (snapshotError) {
     await db.from('crm_communications').update({
