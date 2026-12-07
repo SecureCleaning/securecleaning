@@ -121,7 +121,13 @@ function buildClientCrmHtml(parts: {
   `.trim()
 }
 
-async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string, unknown>) {
+// Internal server-only context: never populated from a request body's extra keys.
+export type CrmRequestedInformationContext = {
+  expectedRecipient: string
+  tokens: Record<string, string>
+  sourceExplanation: string
+}
+async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string, unknown>, requestedInformation?: CrmRequestedInformationContext) {
   const opportunityId = clean(input.opportunityId, 100)
   const senderStaffId = clean(input.senderStaffId, 100) || actor.id
   const templateId = clean(input.templateId, 100)
@@ -178,7 +184,7 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
       .maybeSingle()
     : { data: null, error: null }
   if (intakeError) throw intakeError
-  if (!intake?.contact_basis || !intake.source_explanation) {
+  if ((!intake?.contact_basis || !intake.source_explanation) && !requestedInformation) {
     throw new ClientCrmError('Record the contact basis and source explanation before sending.', 409)
   }
 
@@ -206,7 +212,7 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
   const site = siteResult.data
   if (!contact) throw new ClientCrmError('Client contact not found.', 404)
   const recipient = normalizeCrmEmail(contact.email)
-  if (!recipient || recipient !== normalizeCrmEmail(intake.email)) {
+  if (!recipient || (requestedInformation ? recipient !== normalizeCrmEmail(requestedInformation.expectedRecipient) : recipient !== normalizeCrmEmail(intake?.email))) {
     throw new ClientCrmError('The saved intake and contact emails do not match. Review the record before sending.', 409)
   }
 
@@ -269,15 +275,15 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
     templateAttachments = await getCrmTemplateDocumentsForVersion(templateId, templateVersion)
   }
 
-  const contactName = String(contact.contact_name ?? intake.contact_name ?? '')
+  const contactName = String(contact.contact_name ?? intake?.contact_name ?? '')
   const firstName = String(contact.first_name ?? '').trim() || contactName.split(/\s+/)[0] || ''
   const lastName = String(contact.last_name ?? '').trim() || contactName.split(/\s+/).slice(1).join(' ')
-  const businessName = String(organisation?.business_name ?? intake.business_name ?? '')
-  const city = String(site?.city ?? intake.city ?? '')
+  const businessName = String(organisation?.business_name ?? intake?.business_name ?? '')
+  const city = String(site?.city ?? intake?.city ?? '')
   const cityLabel = city ? city.replace(/^\w/, (letter) => letter.toUpperCase()) : ''
-  const state = String(intake.state ?? '').trim() || (city === 'brisbane' ? 'QLD' : city === 'sydney' ? 'NSW' : city === 'melbourne' ? 'VIC' : '')
-  const address = String(site?.address ?? intake.address ?? '')
-  const leadSource = String(intake.source_provider ?? 'Secure Cleaning')
+  const state = String(intake?.state ?? '').trim() || (city === 'brisbane' ? 'QLD' : city === 'sydney' ? 'NSW' : city === 'melbourne' ? 'VIC' : '')
+  const address = String(site?.address ?? intake?.address ?? '')
+  const leadSource = String(intake?.source_provider ?? 'Secure Cleaning')
   const tokens = {
     industry: await resolveIndustry(site),
     business_name: businessName,
@@ -292,12 +298,15 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
     site_name: String(site?.site_name ?? ''),
     address,
     site_address: address,
-    suburb: String(site?.suburb ?? intake.suburb ?? ''),
-    postcode: String(site?.postcode ?? intake.postcode ?? ''),
+    suburb: String(site?.suburb ?? intake?.suburb ?? ''),
+    postcode: String(site?.postcode ?? intake?.postcode ?? ''),
     city: cityLabel,
     state,
     lead_source: leadSource,
     source_provider: leadSource,
+    ...requestedInformation?.tokens,
+    // The recipient is always the freshly read, authorised CRM contact.
+    ...(requestedInformation ? { email: recipient } : {}),
   }
   const subject = applyCrmTemplateTokens(requestedSubject, tokens)
   const htmlTokens = Object.fromEntries(Object.entries(tokens).map(([key, value]) => [key, escapeHtml(value)]))
@@ -310,7 +319,7 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
   const signature = buildCrmSignature(sender)
   const unsubscribeUrl = `${getSiteUrl()}/unsubscribe?token=${contact.unsubscribe_token}`
   const oneClickUnsubscribeUrl = `${getSiteUrl()}/api/email-preferences/unsubscribe?token=${contact.unsubscribe_token}`
-  const sourceExplanation = String(intake.source_explanation)
+  const sourceExplanation = requestedInformation?.sourceExplanation ?? String(intake?.source_explanation)
   const footer = buildCrmFooter(sourceExplanation, unsubscribeUrl)
   const configuredFrom = process.env.FROM_EMAIL ?? 'quotes@securecleaning.com.au'
   const fromAddress = getCrmSenderFromAddress(sender.email, configuredFrom)
@@ -323,7 +332,7 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
   const finalText = `${content.text}${attachmentNote ? `\n\n${attachmentNote}` : ''}\n\n${signature}${originalQuote.text}\n\n${footer}`
   const outreachSms = smsNotification === OUTREACH_SMS_KIND ? await prepareOutreachSms({
     opportunityId: opportunity.id, phone: String(contact.phone || ''), city,
-    contactBasis: String(intake.contact_basis || ''), followUp: Boolean(followUpToId || followUpQuoteSendId),
+    contactBasis: String(intake?.contact_basis || ''), followUp: Boolean(followUpToId || followUpQuoteSendId),
     active: !['won', 'lost', 'cancelled'].includes(String(opportunity.stage)),
     permissionConfirmed: input.smsPermissionConfirmed === true, actorId: actor.id,
   }) : null
@@ -375,8 +384,8 @@ async function prepareClientCrmEmail(actor: ClientCrmActor, input: Record<string
   }
 }
 
-export async function previewClientCrmEmail(actor: ClientCrmActor, input: Record<string, unknown>) {
-  const prepared = await prepareClientCrmEmail(actor, input)
+export async function previewClientCrmEmail(actor: ClientCrmActor, input: Record<string, unknown>, requestedInformation?: CrmRequestedInformationContext) {
+  const prepared = await prepareClientCrmEmail(actor, input, requestedInformation)
   const attachments = [
     ...(prepared.attachment ? [{ filename: prepared.attachment.filename, url: `/api/admin/client-crm?${new URLSearchParams({ opportunity: prepared.opportunity.id, quoteSendId: prepared.attachment.sendId, format: 'pdf' })}` }] : []),
     ...prepared.templateAttachments.map((document) => ({
@@ -405,7 +414,7 @@ export async function previewClientCrmEmail(actor: ClientCrmActor, input: Record
   }
 }
 
-export async function sendClientCrmEmail(actor: ClientCrmActor, input: Record<string, unknown>) {
+export async function sendClientCrmEmail(actor: ClientCrmActor, input: Record<string, unknown>, requestedInformation?: CrmRequestedInformationContext) {
   const idempotencyKey = clean(input.idempotencyKey, 100)
   if (!/^[0-9a-f-]{36}$/i.test(idempotencyKey)) {
     throw new ClientCrmError('A valid send request is required.')
@@ -413,7 +422,7 @@ export async function sendClientCrmEmail(actor: ClientCrmActor, input: Record<st
   const followUpAt = typeof input.followUpAt === 'string' && input.followUpAt ? input.followUpAt : null
   if (followUpAt && (!/(Z|[+-]\d{2}:\d{2})$/.test(followUpAt) || !Number.isFinite(Date.parse(followUpAt)) || Date.parse(followUpAt) <= Date.now())) throw new ClientCrmError('Choose a future follow-up time including its timezone.')
   const followUpNote = clean(input.followUpNote, 1000)
-  const prepared = await prepareClientCrmEmail(actor, input)
+  const prepared = await prepareClientCrmEmail(actor, input, requestedInformation)
   const {
     db, opportunity, contact, sender, templateId, templateVersion, purpose, recipient, subject,
     content, signature, sourceExplanation, footer, fromAddress, fromHeader, oneClickUnsubscribeUrl,

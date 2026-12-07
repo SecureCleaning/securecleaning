@@ -132,3 +132,20 @@ test('a follow-up of a follow-up retains its saved message chain without the old
   assert.match(result.text,/Second message/);assert.match(result.text,/First message/)
   assert.doesNotMatch(result.text,/unsubscribe|secret/)
 })
+
+test('internal requested-information context preserves preview wording, checks exact recipient and cannot be supplied in API input',async()=>{
+ const saved=globalThis.fetch,backend=fixture();globalThis.fetch=backend.fetch
+ const request={opportunityId:id(3),subject:'Information for <<business_name>>',body:'Hi <<first_name>>'}
+ const context={expectedRecipient:'CLIENT@EXAMPLE.TEST',tokens:{first_name:'Requested name',business_name:'Requested business'},sourceExplanation:'you requested a brochure during a call'}
+ try {
+  const preview=await previewClientCrmEmail(actor,request,context)
+  assert.match(preview.html,/Hi Requested name/);assert.equal(preview.subject,'Information for Requested business')
+  const normal=await previewClientCrmEmail(actor,{...request,requestedInformation:context})
+  assert.match(normal.html,/Hi Test/);assert.doesNotMatch(normal.html,/Requested name/)
+  await assert.rejects(()=>previewClientCrmEmail(actor,request,{...context,expectedRecipient:'other@example.test'}),/emails do not match/)
+  assert.equal(backend.sends.length,0)
+  await sendClientCrmEmail(actor,{...request,previewFingerprint:preview.previewFingerprint,idempotencyKey:id(80)},context)
+  assert.equal(backend.sends.length,1);assert.equal(backend.sends[0].to,'client@example.test');assert.equal(backend.sends[0].html,preview.html)
+  assert.equal(backend.snapshots[0].follow_up_at,null)
+ } finally {globalThis.fetch=saved}
+})

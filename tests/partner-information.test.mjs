@@ -15,16 +15,16 @@ test('brochure details validate locality, optional phone/date and explicit reque
  for(const update of [{email:'a@x.test,b@y.test'},{email:'a@x.test\nBcc:x'},{phone:'letters only'},{businessName:''},{firstName:''},{postcode:'3000'},{followUpDate:'2020-01-01'},{followUpDate:'2099-02-31'},{notes:'x'.repeat(1501)}]) assert.throws(()=>policy.partnerInformationDetails({...input,...update},company))
  assert.throws(()=>policy.partnerInformationDetails(input,{...company,active:false}));assert.throws(()=>policy.informationRequestKey({...input,emailConsent:false}));assert.throws(()=>policy.informationRequestKey({...input,idempotencyKey:'bad'}))
 })
-function service({status='queued',claim=true,sendFailure=false,attachments=1,templateCount=1}={}){
+function service({status='queued',claim=true,sendFailure=false,attachments=1,templateCount=1,reused=false}={}){
  const calls=[]; const sender={id:'staff',role:'agent',active:true,availabilityAssigneeId:'agent',displayName:'Sender',email:'sender@example.test'}
  const template={id:'template',name:policy.PARTNER_INFORMATION_TEMPLATE,subject:'Subject',body:'Hi <<first_name>>',current_version:3}
- const db={from(table){const q={select(){return q},eq(){return q},update(values){calls.push(['update',table,values]);return q},maybeSingle:async()=>({data:claim?{id:'request'}:null}),then(resolve){return Promise.resolve({data:table==='crm_email_templates'?Array(templateCount).fill(template):null}).then(resolve)}};return q},rpc:async(name,values)=>{calls.push(['reserve',name,values]);return {data:{id:input.idempotencyKey,opportunity_id:'opportunity',sender_id:'staff',email_status:status}}}}
+ const db={from(table){const q={select(){return q},eq(){return q},update(values){calls.push(['update',table,values]);return q},maybeSingle:async()=>({data:claim?{id:'request'}:null}),then(resolve){return Promise.resolve({data:table==='crm_email_templates'?Array(templateCount).fill(template):null}).then(resolve)}};return q},rpc:async(name,values)=>{calls.push(['reserve',name,values]);return {data:{id:input.idempotencyKey,opportunity_id:'opportunity',sender_id:'staff',email_status:status,reused_existing:reused}}}}
  const mocks={'server-only':{},'node:crypto':crypto,'./supabase':{getAdminSupabase:()=>db},'./partnerBookingPolicy':booking,'./partnerInformationPolicy':policy,
  './partnerBookingAvailability':{loadPartnerConfig:async()=>({config:{assignees:[{id:'agent',active:true,city:'sydney'}]}})},'./availabilityPriority':{compareBookingPriority:()=>0},'./staffAccounts':{listStaffAccounts:async()=>[sender]},
  './clientCrmPolicy':{getMissingCrmSignatureFields:()=>[],applyCrmTemplateTokens:(text,tokens)=>text.replace('<<first_name>>',tokens.first_name)},
  './clientCrmTemplateDocuments':{getCrmTemplateDocumentsForVersion:async()=>Array(attachments).fill({fileName:'brochure.pdf',sizeBytes:818241}),loadCrmTemplateDocumentContents:async()=>{calls.push(['loadPDF']);return []}},
  './richEmailServer':{parseRichEmailContent:i=>({html:i.body,text:i.body}),sanitizeRichEmailHtml:v=>v},'./richEmailContent':{plainTextToEmailHtml:v=>v},
- './clientCrmEmail':{buildCrmSignature:()=>'',previewClientCrmEmail:async(a,i)=>{calls.push(['preview',a,i]);return {previewFingerprint:'fingerprint'}},sendClientCrmEmail:async(a,i)=>{calls.push(['send',a,i]);if(sendFailure)throw Error('unknown');return {status:'sent'}}},
+ './clientCrmEmail':{buildCrmSignature:()=>'',previewClientCrmEmail:async(a,i,context)=>{calls.push(['preview',a,i,context]);return {previewFingerprint:'fingerprint'}},sendClientCrmEmail:async(a,i,context)=>{calls.push(['send',a,i,context]);if(sendFailure)throw Error('unknown');return {status:'sent'}}},
  './calendarInvite':{getCityTimeZone:()=> 'Australia/Sydney',getDateTimeInTimeZone:()=>new Date('2099-01-01T22:00:00Z')}}
  const exports={};const code=ts.transpileModule(readFileSync(new URL('../src/lib/partnerInformation.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
  vm.runInNewContext(code,{exports,console,require:n=>{if(!(n in mocks))throw Error(n);return mocks[n]}})
@@ -64,4 +64,12 @@ test('approved form renders accessible optional fields and a single explicit sen
  vm.runInNewContext(code,{exports,require:n=>n==='react'?React:n==='react/jsx-runtime'?jsx:n==='@/components/shared/LocalityAutocomplete'?{default:()=>React.createElement('div',null,'Locality picker')}:{defaultPartnerCity:()=> 'sydney'}})
  const html=renderToStaticMarkup(React.createElement(exports.default,{cities:['sydney'],onBusyChange:()=>{}}))
  assert.match(html,/Send information \/ brochure/);assert.match(html,/Phone \(optional\)/);assert.match(html,/Follow-up date \(optional\)/);assert.match(html,/Preview email/);assert.match(html,/Save enquiry &amp; send email/);assert.match(html,/type="checkbox"/)
+})
+
+test('reused client keeps reminder and uses requested preview tokens without changing saved profile',async()=>{
+ const {api,calls}=service({reused:true});await api.submitPartnerInformation(actor,{...input,followUpDate:'2099-01-02'})
+ const send=calls.find(c=>c[0]==='send');assert.equal(send[2].followUpAt,null)
+ assert.equal(send[3].expectedRecipient,'alex@example.test');assert.equal(send[3].tokens.first_name,'Alex');assert.equal(send[3].tokens.business_name,'Example')
+ assert.deepEqual(send[3],calls.find(c=>c[0]==='preview')[3]);assert.match(send[3].sourceExplanation,/requested information/)
+ assert.ok(calls.filter(c=>c[0]==='update').every(c=>c[1]==='partner_information_requests'))
 })

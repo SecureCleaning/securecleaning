@@ -34,13 +34,16 @@ async function configuration(actor: PartnerActor, city: string) {
   if (documents.length !== 1) throw new PartnerError('The information template must have its brochure PDF attached. Contact Secure Cleaning.', 409)
   return { db, sender, template, documents }
 }
+function informationTokens(details: ReturnType<typeof partnerInformationDetails>, companyName: string) {
+  return { first_name: details.firstName, contact_name: details.firstName, name: details.firstName, last_name: '',
+    business_name: details.businessName, company: details.businessName, email: details.email, phone: details.phone,
+    suburb: details.suburb, postcode: details.postcode, state: PARTNER_REGIONS[details.city], city: details.city.replace(/^./, c => c.toUpperCase()),
+    address: '', site_address: '', site_name: '', position_title: '', industry: '', lead_source: companyName, source_provider: companyName }
+}
 export async function previewPartnerInformation(actor: PartnerActor, input: Record<string, unknown>) {
   const details = partnerInformationDetails(input, actor.company)
   const { sender, template, documents } = await configuration(actor, details.city)
-  const tokens = { first_name: details.firstName, contact_name: details.firstName, name: details.firstName, last_name: '',
-    business_name: details.businessName, company: details.businessName, email: details.email, phone: details.phone,
-    suburb: details.suburb, postcode: details.postcode, state: PARTNER_REGIONS[details.city], city: details.city.replace(/^./, c => c.toUpperCase()),
-    address: '', site_address: '', site_name: '', position_title: '', industry: '', lead_source: actor.company.name, source_provider: actor.company.name }
+  const tokens = informationTokens(details, actor.company.name)
   const content = parseRichEmailContent({ body: template.body, bodyHtml: template.body_html, bodyDocument: template.body_document })
   return { subject: applyCrmTemplateTokens(template.subject, tokens), to: details.email, from: `${sender.displayName} <${sender.email}>`,
     html: sanitizeRichEmailHtml(applyCrmTemplateTokens(content.html, Object.fromEntries(Object.entries(tokens).map(([k, v]) => [k, escape(v)])))) + plainTextToEmailHtml(buildCrmSignature(sender)),
@@ -62,7 +65,7 @@ export async function submitPartnerInformation(actor: PartnerActor, input: Recor
     if (['23505', '23514', '42501'].includes(reserved.error.code)) throw new PartnerError('This enquiry needs a Secure Cleaning team review: the contact may already be on file or your access has changed. No email was sent.', 409)
     throw reserved.error
   }
-  const record = reserved.data as { id: string; opportunity_id: string; sender_id: string; email_status: string }
+  const record = reserved.data as { id: string; opportunity_id: string; sender_id: string; email_status: string; reused_existing?: boolean }
   if (record.email_status !== 'queued') return { reference: record.id, emailStatus: record.email_status }
   const claim = await db.from('partner_information_requests').update({ email_status: 'sending' })
     .eq('id', record.id).eq('user_id', actor.id).eq('email_status', 'queued').select('id').maybeSingle()
@@ -74,11 +77,13 @@ export async function submitPartnerInformation(actor: PartnerActor, input: Recor
     const sendInput = { opportunityId: record.opportunity_id, senderStaffId: sender.id, templateId: template.id,
       subject: template.subject, body: template.body, bodyHtml: template.body_html, bodyDocument: template.body_document,
       idempotencyKey: record.id,
-      followUpAt: details.followUpDate ? getDateTimeInTimeZone(details.followUpDate, '09:00', getCityTimeZone(details.city)).toISOString() : null,
+      followUpAt: !record.reused_existing && details.followUpDate ? getDateTimeInTimeZone(details.followUpDate, '09:00', getCityTimeZone(details.city)).toISOString() : null,
       followUpNote: 'Follow up on requested brochure / information',
     }
-    const preview = await previewClientCrmEmail(sender, sendInput)
-    const result = await sendClientCrmEmail(sender, { ...sendInput, previewFingerprint: preview.previewFingerprint })
+    const requestedInformation = { expectedRecipient: details.email, tokens: informationTokens(details, actor.company.name),
+      sourceExplanation: `you requested information during a call with ${actor.company.name}` }
+    const preview = await previewClientCrmEmail(sender, sendInput, requestedInformation)
+    const result = await sendClientCrmEmail(sender, { ...sendInput, previewFingerprint: preview.previewFingerprint }, requestedInformation)
     if (result.status === 'sent') emailStatus = 'sent'
   } catch {
     // CRM records provider outcomes. Never retry an uncertain delivery automatically.
