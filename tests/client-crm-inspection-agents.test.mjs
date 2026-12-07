@@ -46,7 +46,8 @@ test('CRM listing, automatic assignment, booking sync, UI defaults, and appointm
   const workspace = readFileSync(`${projectRoot}/src/components/admin/ClientCrmWorkspace.tsx`, 'utf8')
 
   assert.match(data, /\.filter\(isInspectionStaffAccount\)/)
-  assert.match(data, /isInspectionStaffAccount\(account\) && assigneeIds\.has/)
+  assert.match(data, /const eligibleStaff = staff\.filter\(account =>\s+isInspectionStaffAccount\(account\) && eligibleProfiles\.some/)
+  assert.match(data, /const zoneStaff = eligibleStaff\s*\.filter\(account => assigneeIds\.has/)
   assert.match(data, /isInspectionStaffAccount\(account\) && account\.availabilityAssigneeId === input\.availabilityAssigneeId/)
   assert.match(appointments, /selectedInspector = staff\.find\(\(account\) => account\.id === resolvedStaffId && isInspectionStaffAccount\(account\)\)/)
   assert.match(workspace, /resolveDefaultInspectionStaffId\(/)

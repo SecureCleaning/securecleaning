@@ -184,4 +184,119 @@ console.log('PASS: original shared-email failure reproduced; forward migration a
 console.log('PASS: production NOT NULL failure reproduced; guarded exception rejects ordinary NULL bookings, detachment, foreign linkage and clearing review; original client FK preserved; held requests can be confirmed, rescheduled, cancelled or declined.')
 console.log('PASS: proposal creation with no reservation, independent simultaneous proposals, pending mutation guard, reviewer ownership, confirmation replay, collision rollback, decline and private function grants.')
 console.log('PASS: atomic creation/replay, collision across entry points, cancellation, revoked/expired access, state/calendar restrictions, CRM failure rollback and private grants/RLS.')
+
+// Model the resolved site and opportunity that the deployed CRM sync supplies.
+// Exercise the site-link migration through the actual partner RPCs above.
+await db.exec(`
+ALTER TABLE clients ADD COLUMN organisation_id uuid;
+CREATE TABLE sites (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), organisation_id uuid NOT NULL,
+  address text NOT NULL, suburb text, postcode text, city city_type NOT NULL,
+  is_active boolean NOT NULL DEFAULT true
+);
+CREATE TABLE crm_opportunities (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), organisation_id uuid NOT NULL,
+  primary_contact_id uuid REFERENCES clients(id), site_id uuid REFERENCES sites(id)
+);
+CREATE OR REPLACE FUNCTION sync_client_crm_opportunity(uuid,uuid,uuid,uuid,text,text,text,city_type,text,text,uuid,text)
+RETURNS uuid LANGUAGE plpgsql AS $$
+DECLARE organisation uuid; resolved_site uuid; result uuid;
+BEGIN
+  UPDATE clients SET organisation_id = COALESCE(organisation_id, gen_random_uuid())
+  WHERE id = $3 RETURNING organisation_id INTO organisation;
+  INSERT INTO sites(organisation_id,address,suburb,postcode,city)
+  VALUES(organisation,$5,$6,$7,$8) RETURNING id INTO resolved_site;
+  INSERT INTO crm_opportunities(organisation_id,primary_contact_id,site_id)
+  VALUES(organisation,$3,resolved_site) RETURNING id INTO result;
+  UPDATE bookings SET opportunity_id = result WHERE id = $2 AND opportunity_id IS NULL;
+  RETURN result;
+END $$;
+GRANT ALL ON sites, crm_opportunities TO service_role;
+`)
+const crmFoundation = await readFile(new URL('../supabase/client_crm_foundation_migration.sql', import.meta.url), 'utf8')
+await db.exec(crmFoundation.match(/CREATE OR REPLACE FUNCTION crm_site_identity_key\([\s\S]*?\$\$;/)[0])
+const bookingRowsBeforeSiteMigration = (await db.query('SELECT * FROM bookings ORDER BY id')).rows
+const siteLinkMigration = await readFile(new URL('../supabase/migrations/20261207033537_partner_booking_site_link.sql', import.meta.url), 'utf8')
+await db.exec(siteLinkMigration)
+assert.deepEqual((await db.query('SELECT * FROM bookings ORDER BY id')).rows, bookingRowsBeforeSiteMigration)
+for (const [role, expected] of [['anon', false], ['authenticated', false], ['service_role', true]]) {
+  const { rows: [acl] } = await db.query("SELECT has_function_privilege($1, 'public.link_confirmed_partner_booking_site()', 'EXECUTE') AS allowed", [role])
+  assert.equal(acl.allowed, expected)
+}
+
+const bookingSite = async bookingId => (await db.query(`
+  SELECT b.site_id AS booking_site, o.site_id AS opportunity_site
+  FROM bookings b LEFT JOIN crm_opportunities o ON o.id = b.opportunity_id
+  WHERE b.id = $1`, [bookingId])).rows[0]
+const readyToReview = id => db.query("UPDATE partner_booking_requests SET email_status = 'sent' WHERE id = $1", [id])
+
+await db.exec('SET ROLE service_role')
+const directSiteRequest = request()
+const directWithSite = await call(directSiteRequest, { email: 'direct-site@example.invalid' })
+const directSite = await bookingSite(directWithSite.bookingId)
+assert.ok(directSite.opportunity_site)
+assert.equal(directSite.booking_site, directSite.opportunity_site, 'a direct booking links after CRM sync')
+assert.equal((await call(directSiteRequest, { email: 'direct-site@example.invalid' })).created, false)
+assert.deepEqual(await bookingSite(directWithSite.bookingId), directSite)
+
+const matchingProposalId = request()
+const matchingProposal = await propose(matchingProposalId, { email: 'proposed-site@example.invalid' })
+const pendingSite = await bookingSite(matchingProposal.bookingId)
+assert.ok(pendingSite.opportunity_site)
+assert.equal(pendingSite.booking_site, null, 'proposal waits for confirmation')
+// CRM can reuse an open opportunity whose primary contact is another person
+// in the same organisation, provided it has the exact site.
+await db.query(`
+  WITH other_contact AS (
+    INSERT INTO clients(email, organisation_id)
+    SELECT 'same-site-primary@example.invalid', organisation_id FROM sites WHERE id = $1
+    RETURNING id
+  )
+  UPDATE crm_opportunities SET primary_contact_id = (SELECT id FROM other_contact) WHERE site_id = $1`,
+  [pendingSite.opportunity_site])
+await readyToReview(matchingProposalId)
+await assert.rejects(() => decide(matchingProposalId, 'confirmed', 0), /no longer available/)
+assert.deepEqual(await bookingSite(matchingProposal.bookingId), pendingSite, 'schedule conflict rolls back the site link')
+assert.equal((await decide(matchingProposalId, 'confirmed', 1)).created, true)
+assert.equal((await bookingSite(matchingProposal.bookingId)).booking_site, pendingSite.opportunity_site)
+assert.equal((await decide(matchingProposalId, 'confirmed', 1)).created, false)
+await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [matchingProposal.bookingId])
+
+const declinedSiteRequest = request()
+const declinedWithSite = await propose(declinedSiteRequest, { email: 'declined-site@example.invalid' })
+await readyToReview(declinedSiteRequest)
+await decide(declinedSiteRequest, 'declined', null)
+assert.equal((await bookingSite(declinedWithSite.bookingId)).booking_site, null)
+
+const heldSiteRequest = request()
+const heldWithSite = await propose(heldSiteRequest, changedContact)
+assert.equal(heldWithSite.contactReviewRequired, true)
+await readyToReview(heldSiteRequest)
+await decide(heldSiteRequest, 'confirmed', 1)
+assert.deepEqual(await bookingSite(heldWithSite.bookingId), { booking_site: null, opportunity_site: null })
+await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [heldWithSite.bookingId])
+
+for (const [name, siteUpdate] of [
+  ['wrong-address', "address = 'Wrong Site'"],
+  ['wrong-organisation', 'organisation_id = gen_random_uuid()'],
+  ['inactive-site', 'is_active = false'],
+]) {
+  const proposalId = request()
+  const proposal = await propose(proposalId, { email: `${name}@example.invalid` })
+  const { opportunity_site: siteId } = await bookingSite(proposal.bookingId)
+  await db.query(`UPDATE sites SET ${siteUpdate} WHERE id = $1`, [siteId])
+  await readyToReview(proposalId)
+  await decide(proposalId, 'confirmed', 1)
+  assert.equal((await bookingSite(proposal.bookingId)).booking_site, null, name)
+  await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [proposal.bookingId])
+}
+
+const explicitSiteRequest = request()
+const explicitSiteProposal = await propose(explicitSiteRequest, { email: 'explicit-site@example.invalid' })
+await db.query('UPDATE bookings SET site_id = $1 WHERE id = $2', [directSite.booking_site, explicitSiteProposal.bookingId])
+await readyToReview(explicitSiteRequest)
+await decide(explicitSiteRequest, 'confirmed', 1)
+assert.equal((await bookingSite(explicitSiteProposal.bookingId)).booking_site, directSite.booking_site)
+await db.exec('RESET ROLE')
+console.log('PASS: confirmed partner bookings use the exact CRM site, preserve explicit links and contact holds, and leave previous bookings untouched.')
 await db.close()

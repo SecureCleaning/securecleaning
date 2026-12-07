@@ -7,7 +7,7 @@ process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-key'
 const { getCrmAgentRegion } = await import('../src/lib/clientCrmAssignment.ts')
 const { crmPostcodeMatchesRegion } = await import('../src/lib/clientCrmLocation.ts')
 const { getAustralianLocalitySuggestions } = await import('../src/lib/australianLocalities.ts')
-const { createManualCrmOpportunity, updateCrmProfile } = await import('../src/lib/clientCrmData.ts')
+const { createManualCrmOpportunity, syncBookingCrmOpportunity, syncOnlineQuoteCrmOpportunity, updateCrmProfile } = await import('../src/lib/clientCrmData.ts')
 const assignees = [{ id: 'nsw', city: 'sydney', active: true }, { id: 'vic', city: 'melbourne', active: true }, { id: 'disabled', city: 'sydney', active: false }]
 const actor = { id: 'agent-id', role: 'agent', availabilityAssigneeId: 'nsw' }
 const draft = { businessName: '', firstName: 'Example', email: 'example@example.com', postcode: '2000', contactBasis: 'enquiry' }
@@ -64,6 +64,69 @@ test('creation accepts absent business names, defaults NSW, preserves named busi
     await assert.rejects(updateCrmProfile(actor, { email: 'invalid' }), /valid email address or leave it blank/)
   } finally { global.fetch = original }
 })
+
+test('the NSW default assigns new CRM intake without extending inspection coverage or overriding explicit agents', async () => {
+  const original = global.fetch
+  const writes = []
+  const renata = { id: '72bddeab-8e0e-4bb2-bee4-c48cafbeede6', display_name: 'Renata Mezedi', role: 'agent', active: true, availability_assignee_id: 'nsw' }
+  const otherAgent = { id: 'other-agent', display_name: 'Another Agent', role: 'agent', active: true, availability_assignee_id: 'other-nsw' }
+  const otherNswProfile = { id: 'other-nsw', city: 'sydney', active: true }
+  const config = {
+    assignees: [...assignees, otherNswProfile],
+    zones: [{ id: 'central', name: 'City centre', city: 'sydney', postcodes: ['2000'] }],
+    weeklySlots: [{ assigneeId: 'other-nsw', city: 'sydney', zoneIds: ['central'], active: true }],
+  }
+  const manager = { id: 'manager', role: 'manager' }
+  const outsideCalendar = { ...draft, businessName: 'Example Business', contactName: 'Example', city: 'sydney', postcode: '2450', suburb: 'Coffs Harbour', clientId: 'client', quoteId: 'quote' }
+  global.fetch = async (url, options) => {
+    const path = new URL(String(url)).pathname
+    let response
+    if (path.endsWith('/availability_private_config')) response = { content: JSON.stringify(config) }
+    else if (path.endsWith('/admin_staff_accounts')) response = [otherAgent, renata]
+    else if (path.endsWith('/rpc/save_crm_record_with_premises')) { writes.push(JSON.parse(options.body).p_values); response = 'created-id' }
+    else if (path.endsWith('/rpc/sync_client_crm_opportunity')) { writes.push(JSON.parse(options.body)); response = 'created-id' }
+    else throw new Error('Unexpected request: ' + path)
+    return new Response(JSON.stringify(response), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  const assertAssignment = (id, method) => {
+    assert.equal(writes.at(-1).p_assigned_staff_id, id)
+    assert.equal(writes.at(-1).p_assignment_method, method)
+  }
+  const insideCalendar = { ...outsideCalendar, postcode: '2000', suburb: 'Sydney' }
+  try {
+    await createManualCrmOpportunity(manager, outsideCalendar)
+    assertAssignment(renata.id, 'regional_default')
+    await syncOnlineQuoteCrmOpportunity(insideCalendar)
+    assertAssignment(renata.id, 'regional_default')
+    await syncBookingCrmOpportunity({ ...outsideCalendar, quoteId: null, bookingId: 'booking' })
+    assertAssignment(renata.id, 'regional_default')
+
+    await createManualCrmOpportunity(manager, { ...outsideCalendar, assignedStaffId: otherAgent.id })
+    assertAssignment(otherAgent.id, 'manual_override')
+    await createManualCrmOpportunity({ id: otherAgent.id, role: 'agent', availabilityAssigneeId: otherNswProfile.id }, outsideCalendar)
+    assertAssignment(otherAgent.id, 'agent_self')
+    await syncBookingCrmOpportunity({ ...insideCalendar, quoteId: null, bookingId: 'booking', availabilityAssigneeId: otherNswProfile.id })
+    assertAssignment(otherAgent.id, 'booking_assignee')
+
+    await syncOnlineQuoteCrmOpportunity({ ...outsideCalendar, city: 'melbourne', postcode: '3000', suburb: 'Melbourne' })
+    assertAssignment(null, 'unassigned')
+    await syncOnlineQuoteCrmOpportunity({ ...outsideCalendar, city: 'brisbane', postcode: '4000', suburb: 'Brisbane' })
+    assertAssignment(null, 'unassigned')
+    await syncOnlineQuoteCrmOpportunity({ ...outsideCalendar, postcode: '3000', suburb: 'Melbourne' })
+    assertAssignment(null, 'unassigned')
+
+    renata.active = false
+    await syncOnlineQuoteCrmOpportunity(insideCalendar)
+    assertAssignment(otherAgent.id, 'postcode_auto')
+    renata.active = true
+    for (const profileId of ['disabled', 'vic', 'missing']) {
+      renata.availability_assignee_id = profileId
+      await syncOnlineQuoteCrmOpportunity(outsideCalendar)
+      assertAssignment(null, 'unassigned')
+    }
+  } finally { global.fetch = original }
+})
+
 test('optional-name migration retains the exact profile authorization, concurrency and audit checks', () => {
   const old = readFileSync(new URL('../supabase/client_crm_missing_site_profile_migration.sql', import.meta.url), 'utf8')
   const current = readFileSync(new URL('../supabase/client_crm_optional_business_name_migration.sql', import.meta.url), 'utf8').replace(/^--.*\n/gm, '')

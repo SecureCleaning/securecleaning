@@ -31,6 +31,9 @@ import {
 export type CrmAgentOption = Pick<StaffAccount, 'id' | 'displayName' | 'email' | 'jobTitle' | 'phone' | 'availabilityAssigneeId' | 'active'>
 export type CrmSenderOption = Pick<StaffAccount, 'id' | 'displayName' | 'email' | 'jobTitle' | 'phone' | 'role' | 'availabilityAssigneeId' | 'active'>
 
+// Renata Mezedi's Team Access account. The regional profile link can change.
+const NSW_CRM_DEFAULT_STAFF_ID = '72bddeab-8e0e-4bb2-bee4-c48cafbeede6'
+
 export type CrmQuoteSend = {
   id: string; quoteRef: string; version: number; at: string; subject: string
   senderName: string; recipient: string; hasEmail: boolean; hasDocument: boolean
@@ -214,7 +217,7 @@ export async function resolvePublicSubmissionClient(input: {
   return { id: String(raced.id), existing: true }
 }
 
-export async function getCrmAssignmentCandidates(input: {
+async function getCrmAutomaticAssignment(input: {
   address?: string
   suburb?: string
   postcode?: string
@@ -231,11 +234,19 @@ export async function getCrmAssignmentCandidates(input: {
     .filter((slot) => slot.active && slot.date === undefined && slot.city === input.city && slot.zoneIds.some((zoneId) => matchingZoneIds.has(zoneId)))
     .map((slot) => slot.assigneeId))
   const eligibleProfiles = config.assignees.filter(a => a.active && a.city === input.city)
-  return staff
-    .filter(account => eligibleProfiles.some(a => a.id === account.availabilityAssigneeId))
+  const eligibleStaff = staff.filter(account =>
+    isInspectionStaffAccount(account) && eligibleProfiles.some(profile => profile.id === account.availabilityAssigneeId),
+  )
+  const regionalDefault = input.city === 'sydney' && crmPostcodeMatchesRegion(input.postcode ?? '', input.city)
+    ? eligibleStaff.find(account => account.id === NSW_CRM_DEFAULT_STAFF_ID && account.role === 'agent')
+    : undefined
+  const zoneStaff = eligibleStaff
+    .filter(account => assigneeIds.has(account.availabilityAssigneeId!) && account.id !== regionalDefault?.id)
     .sort((a, b) => priorityMode ? compareBookingPriority(eligibleProfiles.find(p => p.id === a.availabilityAssigneeId)!, eligibleProfiles.find(p => p.id === b.availabilityAssigneeId)!) : 0)
-    .filter((account) => isInspectionStaffAccount(account) && assigneeIds.has(account.availabilityAssigneeId!))
-    .map((account) => ({
+  const orderedStaff = regionalDefault ? [regionalDefault, ...zoneStaff] : zoneStaff
+  return {
+    method: regionalDefault ? 'regional_default' : zoneStaff.length ? 'postcode_auto' : 'unassigned',
+    candidates: orderedStaff.map((account) => ({
       id: account.id,
       displayName: account.displayName,
       email: account.email,
@@ -243,7 +254,8 @@ export async function getCrmAssignmentCandidates(input: {
       phone: account.phone,
       availabilityAssigneeId: account.availabilityAssigneeId,
       active: account.active,
-    }))
+    })),
+  }
 }
 
 async function getAllowedCrmAgents(actor: ClientCrmActor) {
@@ -862,7 +874,8 @@ export async function prepareManualCrmOpportunity(actor: ClientCrmActor, input: 
   if (!crmPostcodeMatchesRegion(postcode, city)) {
     throw new ClientCrmError('The postcode does not match the selected service region.')
   }
-  const candidates = await getCrmAssignmentCandidates({ address, suburb, postcode, city })
+  const automaticAssignment = await getCrmAutomaticAssignment({ address, suburb, postcode, city })
+  const { candidates } = automaticAssignment
   let assignedStaffId: string | null = null
   let assignmentMethod = 'unassigned'
   if (actor.role === 'agent') {
@@ -882,7 +895,7 @@ export async function prepareManualCrmOpportunity(actor: ClientCrmActor, input: 
     assignmentMethod = 'manual_override'
   } else if (candidates[0]) {
     assignedStaffId = candidates[0].id
-    assignmentMethod = 'postcode_auto'
+    assignmentMethod = automaticAssignment.method
   }
 
   const selection = await validatePremisesSelection(input)
@@ -1106,7 +1119,7 @@ export async function syncOnlineQuoteCrmOpportunity(input: {
 }) {
   if (!input.clientId) throw new ClientCrmError('A saved contact is required before linking the quote to the CRM.', 409)
   const db = getAdminSupabase()
-  const candidates = await getCrmAssignmentCandidates(input)
+  const { candidates, method } = await getCrmAutomaticAssignment(input)
   const assignedStaffId = candidates[0]?.id ?? null
   const { data, error } = await db.rpc('sync_client_crm_opportunity', {
     p_quote_id: input.quoteId,
@@ -1120,7 +1133,7 @@ export async function syncOnlineQuoteCrmOpportunity(input: {
     p_source: 'online_quote',
     p_source_explanation: buildContactSourceExplanation({ sourceType: 'online_quote' }),
     p_assigned_staff_id: assignedStaffId,
-    p_assignment_method: assignedStaffId ? 'postcode_auto' : 'unassigned',
+    p_assignment_method: method,
   })
   if (error?.code === '23514') throw new ClientCrmError(error.message)
   if (error) throw error
@@ -1143,12 +1156,14 @@ export async function syncBookingCrmOpportunity(input: {
   availabilityAssigneeId?: string | null
 }) {
   const db = getAdminSupabase()
-  const staff = await listStaffAccounts()
   const linkedAgent = input.availabilityAssigneeId
-    ? staff.find((account) => isInspectionStaffAccount(account) && account.availabilityAssigneeId === input.availabilityAssigneeId)
-    : null
-  const candidates = linkedAgent ? [linkedAgent] : await getCrmAssignmentCandidates(input)
-  const assignedStaffId = candidates[0]?.id ?? null
+    ? (await listStaffAccounts()).find((account) => isInspectionStaffAccount(account) && account.availabilityAssigneeId === input.availabilityAssigneeId)
+    : undefined
+  const automaticAssignment = linkedAgent ? undefined : await getCrmAutomaticAssignment(input)
+  const assignedStaffId = linkedAgent?.id ?? automaticAssignment?.candidates[0]?.id ?? null
+  const assignmentMethod = automaticAssignment?.method === 'regional_default'
+    ? automaticAssignment.method
+    : assignedStaffId ? 'booking_assignee' : 'unassigned'
   const sourceType = input.quoteId ? 'online_quote' : 'direct_booking'
   const { data, error } = await db.rpc('sync_client_crm_opportunity', {
     p_quote_id: input.quoteId,
@@ -1162,7 +1177,7 @@ export async function syncBookingCrmOpportunity(input: {
     p_source: sourceType,
     p_source_explanation: buildContactSourceExplanation({ sourceType }),
     p_assigned_staff_id: assignedStaffId,
-    p_assignment_method: assignedStaffId ? 'booking_assignee' : 'unassigned',
+    p_assignment_method: assignmentMethod,
   })
   if (error?.code === '23514') throw new ClientCrmError(error.message)
   if (error) throw error
