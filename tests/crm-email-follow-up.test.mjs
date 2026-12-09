@@ -22,8 +22,8 @@ function fixture(options={}) {
     let data
     if(parsed.hostname==='api.resend.com') { sends.push(body); data={id:'provider-id'} }
     else if(parsed.hostname!=='fixture.invalid') throw new Error('Unexpected external URL')
-    else if(table==='admin_staff_accounts') data={id:actor.id,role:'agent',active:true,display_name:'Agent',job_title:'Regional Agent',phone:'0400000000',email:'agent@securecleaning.com.au'}
-    else if(table==='crm_opportunities') data={id:id(3),primary_contact_id:id(4),organisation_id:id(5),site_id:null,assigned_staff_id:options.denied?id(99):actor.id}
+    else if(table==='admin_staff_accounts') data={id:actor.id,role:options.role||'agent',active:true,display_name:options.senderName||'Agent',job_title:'Regional Agent',phone:'0400000000',email:options.senderEmail||'agent@securecleaning.com.au'}
+    else if(table==='crm_opportunities') data={id:id(3),primary_contact_id:id(4),organisation_id:id(5),site_id:null,assigned_staff_id:options.assignedStaffId||(options.denied?id(99):actor.id)}
     else if(table==='crm_opportunity_intakes') data={lead_id:id(6)}
     else if(table==='leads') data={email:'client@example.test',contact_basis:'enquiry',source_explanation:'you requested information'}
     else if(table==='clients') data={id:id(4),email:'client@example.test',first_name:'Test',unsubscribe_token:'fixture-token'}
@@ -147,5 +147,18 @@ test('internal requested-information context preserves preview wording, checks e
   await sendClientCrmEmail(actor,{...request,previewFingerprint:preview.previewFingerprint,idempotencyKey:id(80)},context)
   assert.equal(backend.sends.length,1);assert.equal(backend.sends[0].to,'client@example.test');assert.equal(backend.sends[0].html,preview.html)
   assert.equal(backend.snapshots[0].follow_up_at,null)
+ } finally {globalThis.fetch=saved}
+})
+
+test('owner brochure identity controls actual From Reply-To CC and signature independently of regional assignment',async()=>{
+ const saved=globalThis.fetch,backend=fixture({role:'owner',assignedStaffId:id(99),senderName:'Lyle Sinclair',senderEmail:'lyle@securecleaning.com.au'});globalThis.fetch=backend.fetch
+ const owner={...actor,role:'owner'},request={opportunityId:id(3),senderStaffId:actor.id,subject:'Brochure',body:'Hi <<first_name>>'}
+ const context={expectedRecipient:'client@example.test',tokens:{first_name:'Requested'},sourceExplanation:'you requested information'}
+ try {
+  const preview=await previewClientCrmEmail(owner,request,context)
+  assert.equal(preview.from,'Lyle Sinclair - Secure Cleaning <lyle@securecleaning.com.au>');assert.equal(preview.cc,'lyle@securecleaning.com.au')
+  await sendClientCrmEmail(owner,{...request,idempotencyKey:id(90),previewFingerprint:preview.previewFingerprint},context)
+  assert.equal(backend.sends.length,1);const mail=backend.sends[0]
+  assert.equal(mail.from,preview.from);assert.equal(mail.cc,'lyle@securecleaning.com.au');assert.equal(mail.reply_to,'lyle@securecleaning.com.au');assert.match(mail.html,/Lyle Sinclair/);assert.equal(mail.to,'client@example.test')
  } finally {globalThis.fetch=saved}
 })

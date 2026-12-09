@@ -1,5 +1,8 @@
 import { companyEnabled, localDate, partnerLocation, PartnerError, textField, type PartnerCompany } from './partnerBookingPolicy'
 
+// Verified permanent owner identity; never fall back to a regional sender.
+export const PARTNER_INFORMATION_SENDER_ID = '5576f929-8464-49bf-8a41-1341a8b11cd6'
+export const PARTNER_INFORMATION_SENDER_EMAIL = 'lyle@securecleaning.com.au'
 export const PARTNER_INFORMATION_TEMPLATE = 'Telemarketing - Email Information'
 export function partnerInformationDetails(input: Record<string, unknown>, company: PartnerCompany) {
   const location = partnerLocation(input)

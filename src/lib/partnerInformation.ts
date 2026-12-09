@@ -4,7 +4,7 @@ import type { PartnerActor } from './partnerBookingAuth'
 import type { ClientCrmActor } from './clientCrmAuth'
 import { getAdminSupabase } from './supabase'
 import { PartnerError, PARTNER_REGIONS } from './partnerBookingPolicy'
-import { informationRequestKey, partnerInformationDetails, PARTNER_INFORMATION_TEMPLATE } from './partnerInformationPolicy'
+import { informationRequestKey, partnerInformationDetails, PARTNER_INFORMATION_TEMPLATE, PARTNER_INFORMATION_SENDER_ID, PARTNER_INFORMATION_SENDER_EMAIL } from './partnerInformationPolicy'
 import { loadPartnerConfig } from './partnerBookingAvailability'
 import { compareBookingPriority } from './availabilityPriority'
 import { listStaffAccounts } from './staffAccounts'
@@ -26,13 +26,16 @@ async function configuration(actor: PartnerActor, city: string) {
   if (templates.error) throw templates.error
   if (templates.data?.length !== 1 || templates.data[0].sms_notification) throw new PartnerError('The information email template needs a Secure Cleaning team check.', 409)
   const template = templates.data[0]
-  // Brochure enquiries require a regional sender, not an available appointment.
+  // Regional ownership stays separate from the permanent owner email identity.
   const assignees = source.config.assignees.filter(a => a.active && a.city === city && actor.company.assignee_ids.includes(a.id)).sort(compareBookingPriority)
-  const sender = assignees.map(a => staff.find(s => s.active && ['owner', 'manager', 'agent'].includes(s.role) && s.availabilityAssigneeId === a.id)).find(Boolean) as ClientCrmActor | undefined
-  if (!sender || getMissingCrmSignatureFields(sender).length) throw new PartnerError('The regional email sender needs a Secure Cleaning team check.', 409)
+  const assignedStaff = assignees.map(a => staff.find(s => s.active && ['owner', 'manager', 'agent'].includes(s.role) && s.availabilityAssigneeId === a.id)).find(Boolean) as ClientCrmActor | undefined
+  if (!assignedStaff) throw new PartnerError('The regional enquiry assignment needs a Secure Cleaning team check.', 409)
+  const sender = staff.find(s => s.id === PARTNER_INFORMATION_SENDER_ID && s.active && s.role === 'owner'
+    && s.email.trim().toLowerCase() === PARTNER_INFORMATION_SENDER_EMAIL) as ClientCrmActor | undefined
+  if (!sender || getMissingCrmSignatureFields(sender).length) throw new PartnerError("Lyle's brochure email signature needs a Secure Cleaning team check.", 409)
   const documents = await getCrmTemplateDocumentsForVersion(template.id, template.current_version)
   if (documents.length !== 1) throw new PartnerError('The information template must have its brochure PDF attached. Contact Secure Cleaning.', 409)
-  return { db, sender, template, documents }
+  return { db, sender, assignedStaff, template, documents }
 }
 function informationTokens(details: ReturnType<typeof partnerInformationDetails>, companyName: string) {
   return { first_name: details.firstName, contact_name: details.firstName, name: details.firstName, last_name: '',
@@ -45,7 +48,7 @@ export async function previewPartnerInformation(actor: PartnerActor, input: Reco
   const { sender, template, documents } = await configuration(actor, details.city)
   const tokens = informationTokens(details, actor.company.name)
   const content = parseRichEmailContent({ body: template.body, bodyHtml: template.body_html, bodyDocument: template.body_document })
-  return { subject: applyCrmTemplateTokens(template.subject, tokens), to: details.email, from: `${sender.displayName} <${sender.email}>`,
+  return { subject: applyCrmTemplateTokens(template.subject, tokens), to: details.email, from: `${sender.displayName} - Secure Cleaning <${sender.email}>`, replyTo: sender.email, cc: sender.email,
     html: sanitizeRichEmailHtml(applyCrmTemplateTokens(content.html, Object.fromEntries(Object.entries(tokens).map(([k, v]) => [k, escape(v)])))) + plainTextToEmailHtml(buildCrmSignature(sender)),
     attachments: documents.map(d => ({ fileName: d.fileName, sizeBytes: d.sizeBytes })), templateName: template.name }
 }
@@ -53,19 +56,19 @@ export async function submitPartnerInformation(actor: PartnerActor, input: Recor
   const idempotencyKey = informationRequestKey(input)
   const details = partnerInformationDetails(input, actor.company)
   const fingerprint = createHash('sha256').update(JSON.stringify(details)).digest('hex')
-  const { db, sender, template, documents } = await configuration(actor, details.city)
+  const { db, sender, assignedStaff, template, documents } = await configuration(actor, details.city)
   // Verify the required attachment is readable before saving the enquiry.
   await loadCrmTemplateDocumentContents(documents)
-  const reserved = await db.rpc('reserve_partner_information', {
+  const reserved = await db.rpc('reserve_partner_information_v2', {
     p_user_id: actor.id, p_session_version: actor.session_version, p_request_id: idempotencyKey,
-    p_input_hash: fingerprint, p_inputs: { ...details, emailConsent: true }, p_sender_id: sender.id,
+    p_input_hash: fingerprint, p_inputs: { ...details, emailConsent: true }, p_sender_id: sender.id, p_assigned_staff_id: assignedStaff.id,
   })
   if (reserved.error) {
     if (reserved.error.code === '54000') throw new PartnerError('The hourly enquiry limit has been reached. Please try later.', 429)
     if (['23505', '23514', '42501'].includes(reserved.error.code)) throw new PartnerError('This enquiry needs a Secure Cleaning team review: the contact may already be on file or your access has changed. No email was sent.', 409)
     throw reserved.error
   }
-  const record = reserved.data as { id: string; opportunity_id: string; sender_id: string; email_status: string; reused_existing?: boolean }
+  const record = reserved.data as { id: string; opportunity_id: string; sender_id: string; assigned_staff_id?: string; email_status: string; reused_existing?: boolean }
   if (record.email_status !== 'queued') return { reference: record.id, emailStatus: record.email_status }
   const claim = await db.from('partner_information_requests').update({ email_status: 'sending' })
     .eq('id', record.id).eq('user_id', actor.id).eq('email_status', 'queued').select('id').maybeSingle()
@@ -73,7 +76,7 @@ export async function submitPartnerInformation(actor: PartnerActor, input: Recor
   if (!claim.data) return { reference: record.id, emailStatus: 'sending' }
   let emailStatus = 'review_required'
   try {
-    if (record.sender_id !== sender.id) throw new Error('Sender configuration changed')
+    if (record.sender_id !== sender.id || record.assigned_staff_id !== assignedStaff.id) throw new Error('Sender configuration changed')
     const sendInput = { opportunityId: record.opportunity_id, senderStaffId: sender.id, templateId: template.id,
       subject: template.subject, body: template.body, bodyHtml: template.body_html, bodyDocument: template.body_document,
       idempotencyKey: record.id,

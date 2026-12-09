@@ -7,8 +7,8 @@ await db.exec(`
 CREATE ROLE anon;CREATE ROLE authenticated;CREATE ROLE service_role BYPASSRLS;
 CREATE TYPE city_type AS ENUM('sydney','melbourne','brisbane');
 CREATE TABLE partner_booking_companies(id uuid PRIMARY KEY,name text,active boolean,cities text[],assignee_ids text[],expires_at timestamptz);
-CREATE TABLE partner_booking_users(id uuid PRIMARY KEY,company_id uuid,active boolean,session_version uuid,display_name text);
-CREATE TABLE admin_staff_accounts(id uuid PRIMARY KEY,active boolean,role text,availability_assignee_id text, display_name text);
+CREATE TABLE partner_booking_users(id uuid PRIMARY KEY,company_id uuid,active boolean,session_version uuid,display_name text,email text);
+CREATE TABLE admin_staff_accounts(id uuid PRIMARY KEY,active boolean,role text,availability_assignee_id text, display_name text,email text);
 CREATE TABLE availability_private_config(key text,content text);
 CREATE TABLE crm_opportunities(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),notes text,stage text,next_follow_up_at timestamptz, primary_contact_id uuid,organisation_id uuid,site_id uuid,assigned_staff_id uuid);
 CREATE TABLE clients(id uuid PRIMARY KEY,email text,city city_type,organisation_id uuid,business_name text);
@@ -21,7 +21,7 @@ CREATE FUNCTION advance_crm_lead_stage(uuid,text,text) RETURNS void LANGUAGE sql
 CREATE TABLE admin_audit_log(entity_type text,entity_ref text,action text,details jsonb);
 CREATE FUNCTION create_client_crm_opportunity(text,text,text,text,text,text,text,city_type,text,text,text,text,text,uuid,text,text,uuid,text) RETURNS uuid LANGUAGE plpgsql AS $$
 DECLARE result uuid; BEGIN IF $1='FAIL' THEN RAISE EXCEPTION 'reconcile' USING ERRCODE='23514';END IF;
-INSERT INTO crm_opportunities(notes) VALUES($16) RETURNING id INTO result;RETURN result;END $$;
+INSERT INTO crm_opportunities(notes,assigned_staff_id) VALUES($16,$14) RETURNING id INTO result;RETURN result;END $$;
 GRANT USAGE ON SCHEMA public TO service_role;GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
 `)
 const noteSql=await readFile(new URL('../supabase/client_crm_profile_notes_migration.sql',import.meta.url),'utf8')
@@ -32,7 +32,7 @@ await db.exec('CREATE TRIGGER crm_lead_contact_stage AFTER INSERT OR UPDATE OF s
 const u='11111111-1111-4111-8111-111111111111',c='22222222-2222-4222-8222-222222222222',s='33333333-3333-4333-8333-333333333333',v='44444444-4444-4444-8444-444444444444'
 await db.query("insert into partner_booking_companies values($1,'Caller',true,ARRAY['sydney'],ARRAY['agent'],null)",[c])
 await db.query("insert into partner_booking_users values($1,$2,true,$3,'Caller')",[u,c,v])
-await db.query("insert into admin_staff_accounts values($1,true,'agent','agent','Sender')",[s])
+await db.query("insert into admin_staff_accounts values($1,true,'agent','agent','Sender','regional@securecleaning.com.au')",[s])
 await db.query("insert into availability_private_config values('availability.config',$1)",[JSON.stringify({assignees:[{id:'agent',active:true,city:'sydney'}]})])
 let n=0;const key=()=>`55555555-5555-4555-8555-${String(++n).padStart(12,'0')}`
 const inputs={city:'sydney',businessName:'Example',firstName:'Alex',email:'alex@example.invalid',phone:'',suburb:'Sydney',postcode:'2000',notes:'Internal note',emailConsent:true}
@@ -77,4 +77,36 @@ await assert.rejects(()=>call(key()),/permission denied/)
 await assert.rejects(()=>db.query('select * from partner_information_requests'),/permission denied/)
 await db.exec('reset role;set role authenticated')
 await assert.rejects(()=>call(key()),/permission denied/)
-await db.close();console.log('Partner information SQL: existing-client reuse, notes, preservation, ambiguity, region/owner, recipient, replay, new enquiries and ACL passed')
+// Forward sender migration: historical requests keep their original regional sender.
+await db.exec('reset role')
+await db.query('update partner_booking_companies set active=true where id=$1',[c])
+await db.query('delete from crm_opportunities where id<>$1',[r.opportunity_id])
+const oldRequests=(await db.query('select to_jsonb(r) value from partner_information_requests r order by id')).rows
+await db.exec(await readFile(new URL('../supabase/migrations/20261207052405_partner_information_owner_sender.sql',import.meta.url),'utf8'))
+assert.deepEqual((await db.query("select to_jsonb(r)-'assigned_staff_id' value from partner_information_requests r order by id")).rows,oldRequests)
+const owner='5576f929-8464-49bf-8a41-1341a8b11cd6'
+await db.query("insert into admin_staff_accounts values($1,true,'owner',null,'Lyle Sinclair','lyle@securecleaning.com.au')",[owner])
+const callV2=async(request,hash='f'.repeat(64),sender=owner,regional=s,details=inputs)=>(await db.query('select reserve_partner_information_v2($1,$2,$3,$4,$5,$6,$7) result',[u,v,request,hash,JSON.stringify(details),sender,regional])).rows[0].result
+await db.exec('set role service_role')
+const beforeOwner=(await db.query('select to_jsonb(o) value from crm_opportunities o order by id')).rows
+const owned=await callV2(key());assert.equal(owned.sender_id,owner);assert.equal(owned.assigned_staff_id,s);assert.equal(owned.opportunity_id,r.opportunity_id)
+assert.deepEqual((await db.query('select to_jsonb(o) value from crm_opportunities o order by id')).rows,beforeOwner)
+assert.equal((await callV2(owned.id)).id,owned.id)
+assert.equal((await callV2(id,'a'.repeat(64))).sender_id,s,'historic retry preserves original sender, app will not resend')
+await db.query("insert into crm_communications(opportunity_id,idempotency_key,sender_staff_id,to_email,status,sent_at) values($1,$2,$3,$4,'sent',now())",[owned.opportunity_id,owned.id,owner,inputs.email])
+assert.deepEqual((await db.query('select to_jsonb(o) value from crm_opportunities o order by id')).rows,beforeOwner)
+await assert.rejects(()=>db.query('update crm_communications set sender_staff_id=$1 where idempotency_key=$2',[s,owned.id]),/identity/)
+await assert.rejects(()=>callV2(key(),'1'.repeat(64),s),/sender unavailable/)
+await db.query('update admin_staff_accounts set active=false where id=$1',[owner]);await assert.rejects(()=>callV2(key(),'1'.repeat(64)),/sender unavailable/)
+await assert.rejects(()=>db.query("update crm_communications set status='sending' where idempotency_key=$1",[owned.id]),/sender unavailable/)
+await db.query('update admin_staff_accounts set active=true where id=$1',[owner])
+await db.query("update clients set city='melbourne' where id=$1",[contact]);await assert.rejects(()=>callV2(key(),'1'.repeat(64)),/access/)
+await db.query("update clients set city='sydney' where id=$1",[contact])
+await db.query('update crm_opportunities set assigned_staff_id=$1 where id=$2',[owner,r.opportunity_id]);await assert.rejects(()=>callV2(key(),'1'.repeat(64)),/access/)
+await db.query('update crm_opportunities set assigned_staff_id=$1 where id=$2',[s,r.opportunity_id])
+const fresh=await callV2(key(),'2'.repeat(64),owner,s,{...inputs,email:'fresh@example.invalid'})
+assert.equal(fresh.sender_id,owner);assert.equal(fresh.assigned_staff_id,s);assert.equal(fresh.reused_existing,false)
+assert.equal((await db.query('select assigned_staff_id from crm_opportunities where id=$1',[fresh.opportunity_id])).rows[0].assigned_staff_id,s)
+await db.exec('reset role;set role anon');await assert.rejects(()=>callV2(key()),/permission denied/)
+await db.exec('reset role;set role authenticated');await assert.rejects(()=>callV2(key()),/permission denied/)
+await db.close();console.log('Partner information SQL: existing-client reuse, notes, preservation, ambiguity, region/owner, recipient, replay, new enquiries owner sender separation and ACL passed')
