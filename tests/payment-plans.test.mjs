@@ -6,8 +6,14 @@ import ts from 'typescript'
 import * as crypto from 'node:crypto'
 import * as policy from '../src/lib/paymentPlanPolicy.ts'
 import * as emailTemplate from '../src/lib/paymentPlanStatementEmail.ts'
+import * as statementPolicy from '../src/lib/paymentPlanStatementPolicy.ts'
 
 const id = n => `00000000-0000-4000-8000-${String(n).padStart(12,'0')}`
+const accounts = () => [
+  {id:id(70),role:'agent',active:true,availabilityAssigneeId:'nsw',displayName:'NSW Agent',email:'nsw@example.test'},
+  {id:id(71),role:'agent',active:true,availabilityAssigneeId:'vic',displayName:'VIC Agent',email:'vic@example.test'},
+]
+const profiles = () => [{id:'nsw',active:true,city:'sydney'},{id:'vic',active:true,city:'melbourne'}]
 const actor = { id: id(1), role: 'owner', productState: null, displayName: 'Test Staff', email: 'staff@example.test' }
 const record = (extra = {}) => ({ id:id(10), version:1, status:'active', saleId:id(20), saleCode:'PS-TEST-20', saleStatus:'active_payment_plan',
   cleanerId:id(30), cleanerName:'Example Cleaner', contactName:'Casey', email:'cleaner@example.test', productCode:'C-20', suburb:'Sydney', state:'NSW', siteName:'PRIVATE client name',
@@ -51,6 +57,7 @@ test('statement combines sites and exact instalment amounts but omits internal c
 
 function fixture(options={}) {
   const records=options.records??[record()];const deliveries=[];const sends=[];const reads=[]
+  const staff=options.accounts??accounts(),assignees=options.profiles??profiles()
   class ProductError extends Error { constructor(message,status=400){super(message);this.status=status} }
   class Rejected extends Error {}
   const db={rpc:async(name,args)=>{assert.equal(name,'cleaner_payment_plan_report');reads.push(args);return{data:records,error:null}},from(table){
@@ -64,13 +71,14 @@ function fixture(options={}) {
   vm.runInNewContext(code,{exports,console,require(name){const mocks={
     'server-only':{},'node:crypto':crypto,'@/lib/supabase':{getAdminSupabase:()=>db},'@/lib/contractProducts':{ContractProductError:ProductError},
     '@/lib/contractSalePolicy':{canManageContractSale:(role,_,state,target)=>role!=='agent'||state===target,normalizeInvoiceEmail:value=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)?value.toLowerCase():''},
+    '@/lib/paymentPlanStatementPolicy':statementPolicy,'@/lib/staffAccounts':{listStaffAccounts:async()=>staff},'@/lib/availability':{getAvailabilityConfig:async()=>({assignees})},
     '@/lib/paymentPlanPolicy':{...policy,paymentPlanToday:()=>options.day??'2026-12-09'},'@/lib/paymentPlanStatementEmail':emailTemplate,
     '@/lib/cleanerEmailSenders':{resolveCleanerEmailSender:async()=>({from:'Staff <staff@example.test>',replyTo:'staff@example.test',cc:'staff@example.test',signature:'Kind regards,\nStaff'})},
     '@/lib/email':{EmailProviderRejectedError:Rejected,sendEmailOrThrow:async(payload,settings)=>{sends.push({payload,settings});if(options.rejected)throw new Rejected();if(options.uncertain)throw new Error('timeout');return{id:'fixture-provider'}}},
   };if(!(name in mocks))throw Error(`Unexpected dependency ${name}`);return mocks[name]}})
-  const preview=()=>exports.paymentPlanStatement(actor,{action:'preview',cleanerId:id(30)})
+  const preview=(extra={})=>exports.paymentPlanStatement(actor,{action:'preview',cleanerId:id(30),...extra})
   const send=async(p,extra={})=>exports.paymentPlanStatement(actor,{action:'send',cleanerId:id(30),fingerprint:p.fingerprint,requestId:id(50),reviewed:true,...extra})
-  return {module:exports,deliveries,sends,records,preview,send,reads}
+  return {module:exports,deliveries,sends,records,preview,send,reads,staff,assignees}
 }
 test('preview is read-only; explicit send records one snapshot, routes replies correctly and deduplicates later clicks',async()=>{
   const f=fixture();const preview=await f.preview();assert.equal(f.deliveries.length,0);assert.equal(f.sends.length,0)
@@ -125,4 +133,71 @@ test('payment plan routes reject unauthenticated, cross-origin, oversized, limit
   const denied=routeFixture({signedIn:false});assert.equal((await denied.api.GET({})).status,403);assert.equal(denied.calls.length,0)
   const okay=routeFixture();assert.equal((await okay.api.GET({})).headers['Cache-Control'],'private, no-store')
   const error=await routeFixture({serviceError:true}).api.GET({});assert.equal(error.status,500);assert.doesNotMatch(JSON.stringify(error),/PRIVATE/)
+})
+
+
+test('custom statement wording appears above protected amounts in HTML and text with safe multiline escaping',()=>{
+  const group=policy.groupPaymentPlans([record()],'2026-12-09')[0]
+  const wording={subject:'Your agreed payment dates',message:'Thanks Casey.\n\nPlease call <script>alert(1)</script> & reply.'}
+  const mail=emailTemplate.paymentPlanStatementEmail(group,'2026-12-09','Kind regards,\nStaff',wording)
+  assert.equal(mail.subject,wording.subject)
+  assert.match(mail.html,/Thanks Casey\.<br><br>Please call &lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; reply\./)
+  assert.doesNotMatch(mail.html,/<script>/);assert.ok(mail.html.indexOf('Thanks Casey')<mail.html.indexOf('Total outstanding'))
+  assert.ok(mail.text.includes(wording.message));assert.match(mail.text,/Remaining \$80\.00/)
+  assert.match(mail.html,/This summary is not a new invoice/);assert.match(mail.html,/Kind regards,<br>Staff/)
+})
+test('statement wording rejects blank, oversized, malformed and injected headers before any send',async()=>{
+  for(const extra of [{subject:''},{subject:'a'.repeat(201)},{subject:'Hi\r\nBcc: attacker@example.test'},{subject:[]},{message:'   '},{message:'x'.repeat(4001)},{message:{html:'bad'}},{message:'bad\u0000text'},{ccAgentIds:'anything@example.test'},{ccAgentIds:[id(70),null]}]){
+    const f=fixture();await assert.rejects(f.preview(extra),e=>e.status===400);assert.equal(f.deliveries.length,0);assert.equal(f.sends.length,0)
+  }
+  assert.deepEqual(statementPolicy.statementDraft({subject:'  Hello  ',message:'First\r\nSecond',ccAgentIds:[id(70),id(70)]},'2026-12-09'),{subject:'Hello',message:'First\nSecond',ccAgentIds:[id(70)]})
+})
+test('agent CC options require active unambiguous Team Access links and access to every statement site',()=>{
+  const group=policy.groupPaymentPlans([record()],'2026-12-09')[0]
+  const eligible=statementPolicy.statementCcAgents(actor,group,accounts(),profiles())
+  assert.deepEqual(eligible,[{id:id(70),name:'NSW Agent',email:'nsw@example.test',state:'NSW'}])
+  assert.deepEqual(statementPolicy.statementCcAgents({...actor,role:'agent'},group,accounts(),profiles()),[])
+  for(const change of [a=>a[0].active=false,a=>a[0].email='bad',a=>a[0].role='viewer',a=>a[0].availabilityAssigneeId=null,a=>a.push({...a[0],id:id(72)})]){
+    const a=accounts();change(a);assert.deepEqual(statementPolicy.statementCcAgents(actor,group,a,profiles()),[])
+  }
+  assert.deepEqual(statementPolicy.statementCcAgents(actor,group,accounts(),profiles().map(p=>({...p,active:false}))),[])
+  const mixed=policy.groupPaymentPlans([record(),record({id:id(11),saleId:id(21),state:'VIC'})],'2026-12-09')[0]
+  assert.deepEqual(statementPolicy.statementCcAgents(actor,mixed,accounts(),profiles()),[])
+  const proposed=policy.groupPaymentPlans([record(),record({id:id(11),saleId:id(21),state:'VIC',status:'awaiting_acceptance'})],'2026-12-09')[0]
+  assert.equal(statementPolicy.statementCcAgents(actor,proposed,accounts(),profiles()).length,1)
+})
+test('optional CC and edited wording are previewed, delivered and snapshotted exactly without altering financial records',async()=>{
+  const f=fixture(),before=JSON.stringify(f.records)
+  const opts=await f.module.paymentPlanStatement(actor,{action:'email-options',cleanerId:id(30)})
+  assert.equal(opts.ccAgents.length,1);assert.equal(f.deliveries.length,0)
+  const edits={subject:'Payment follow-up',message:'Thanks for your time.\nPlease review the dates below.',ccAgentIds:[id(70)]}
+  const preview=await f.preview(edits);assert.deepEqual(Array.from(preview.cc),['nsw@example.test','staff@example.test'])
+  await f.send(preview,{...edits,total:0,recipient:'forged@example.test'})
+  assert.equal(f.sends.length,1);assert.equal(f.sends[0].payload.subject,edits.subject);assert.ok(f.sends[0].payload.text.includes(edits.message))
+  assert.equal(JSON.stringify(f.deliveries[0].payload_snapshot),JSON.stringify(f.sends[0].payload));assert.equal(JSON.stringify(f.records),before)
+  assert.equal(f.sends[0].payload.to,'cleaner@example.test');assert.match(f.sends[0].payload.html,/\$180\.00/)
+  assert.equal(f.sends[0].payload.replyTo,'staff@example.test')
+})
+test('wording and CC changes invalidate a preview; inaccessible, inactive or changed agent copies cannot be sent',async()=>{
+  for(const edits of [{subject:'Changed'},{message:'Changed'},{ccAgentIds:[id(70)]}]){
+    const f=fixture();await assert.rejects(f.send(await f.preview(),edits),/changed/);assert.equal(f.sends.length,0)
+  }
+  for(const idValue of [id(71),id(999)]){const f=fixture();await assert.rejects(f.preview({ccAgentIds:[idValue]}),e=>e.status===409);assert.equal(f.sends.length,0)}
+  for(const change of [f=>f.staff[0].active=false,f=>f.staff[0].email='changed@example.test',f=>f.assignees[0].active=false,f=>f.assignees[0].city='melbourne']){
+    const f=fixture(),edits={ccAgentIds:[id(70)]},p=await f.preview(edits);change(f)
+    await assert.rejects(f.send(p,edits),e=>e.status===409);assert.equal(f.sends.length,0)
+  }
+  const f=fixture();await assert.rejects(f.module.paymentPlanStatement({...actor,role:'agent',productState:'NSW'},{action:'preview',cleanerId:id(30),ccAgentIds:[id(70)]}),e=>e.status===409)
+})
+test('copying the recipient never creates a duplicate CC and edited wording cannot bypass sent or uncertain statement protection',async()=>{
+  const same=fixture();same.staff[0].email='CLEANER@example.test'
+  assert.deepEqual(Array.from((await same.preview({ccAgentIds:[id(70)]})).cc),['staff@example.test'])
+  for(const uncertain of [false,true]){
+    const f=fixture({uncertain}),first=await f.preview()
+    if(uncertain)await assert.rejects(f.send(first));else await f.send(first)
+    const edits={subject:'Different wording',message:'Another introduction.',ccAgentIds:[id(70)]},second=await f.preview(edits)
+    if(uncertain)await assert.rejects(f.send(second,{...edits,requestId:id(51)}),/already attempted/)
+    else assert.equal((await f.send(second,{...edits,requestId:id(51)})).alreadySent,true)
+    assert.equal(f.sends.length,1);assert.equal(f.deliveries.length,1)
+  }
 })

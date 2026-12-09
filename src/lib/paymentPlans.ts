@@ -8,6 +8,9 @@ import { groupPaymentPlans, paymentPlanToday, type PlanRecord } from '@/lib/paym
 import { paymentPlanStatementEmail } from '@/lib/paymentPlanStatementEmail'
 import { resolveCleanerEmailSender } from '@/lib/cleanerEmailSenders'
 import { EmailProviderRejectedError, sendEmailOrThrow } from '@/lib/email'
+import { statementDraft, statementCcAgents } from '@/lib/paymentPlanStatementPolicy'
+import { listStaffAccounts } from '@/lib/staffAccounts'
+import { getAvailabilityConfig } from '@/lib/availability'
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -26,6 +29,12 @@ export async function paymentPlanStatement(actor: ContractProductActor, input: R
   const group = report.cleaners.find(row => row.id === input.cleanerId)
   if (!group) throw new ContractProductError('Payment plans not found.', 404)
   const db = getAdminSupabase()
+  async function ccOptions() {
+    if (!['owner', 'manager'].includes(actor.role)) return []
+    const [accounts, config] = await Promise.all([listStaffAccounts(), getAvailabilityConfig()])
+    return statementCcAgents(actor, group!, accounts, config.assignees)
+  }
+  if (input.action === 'email-options') return { ccAgents: await ccOptions() }
   if (input.action === 'history') {
     let query = db.from('cleaner_payment_plan_statements').select('id, recipient, status, created_at, sent_at, as_of').eq('cleaner_id', group.id)
     if (actor.role === 'agent') query = query.eq('scope_state', actor.productState)
@@ -41,9 +50,17 @@ export async function paymentPlanStatement(actor: ContractProductActor, input: R
   let sender
   try { sender = await resolveCleanerEmailSender(actor, actor.id, actor.productState ?? undefined) }
   catch (error) { throw new ContractProductError(error instanceof Error ? error.message : 'Check your Team Access email signature.', 409) }
-  const payload = { from: sender.from, to, replyTo: sender.replyTo, ...(sender.cc.toLowerCase() !== to ? { cc: [sender.cc] } : {}), ...paymentPlanStatementEmail(group, report.asOf, sender.signature) }
-  // Rebuild on send: changes to recipient, balances, schedule, day or sender require another preview.
+  let draft
+  try { draft = statementDraft(input, report.asOf) }
+  catch (error) { throw new ContractProductError(error instanceof Error ? error.message : 'Check the email wording and CC selection.') }
+  const options = draft.ccAgentIds.length ? await ccOptions() : []
+  const selected = draft.ccAgentIds.map(id => options.find(option => option.id === id))
+  if (selected.some(agent => !agent)) throw new ContractProductError('A selected agent is unavailable or cannot access every site in this statement. Review the CC selection and preview again.', 409)
+  const cc = [...new Set([sender.cc, ...selected.map(agent => agent!.email)].map(email => email.trim().toLowerCase()))].filter(email => email !== to).sort()
+  const payload = { from: sender.from, to, replyTo: sender.replyTo, ...(cc.length ? { cc } : {}), ...paymentPlanStatementEmail(group, report.asOf, sender.signature, draft) }
+  // Rebuild on send: wording, CC, recipient, balances, schedule, day or sender changes require another preview.
   const fingerprint = hash(payload)
+  // Wording and CC edits must not bypass the existing same-statement duplicate guard.
   const reportHash = hash({ asOf: report.asOf, to, cleanerId: group.id,
     plans: group.plans.filter(plan => plan.collectible && plan.outstandingCents > 0).map(plan => ({ id: plan.id, version: plan.version, invoice: plan.invoiceNumber, total: plan.invoiceTotalCents, paid: plan.confirmedPaidCents, opening: plan.openingPaidCents, rows: plan.instalments })) })
   if (input.action === 'preview') return { ...payload, fingerprint, asOf: report.asOf }
