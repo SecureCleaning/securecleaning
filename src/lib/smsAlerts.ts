@@ -1,6 +1,7 @@
 import 'server-only'
 import { getAdminSupabase } from './supabase'
 import { smsSettings } from './smsData'
+import { checkEmailRecipientPolicy } from './emailRecipientPolicy'
 /** Store safe codes only. Never persist API bodies or credentials in alerts. */
 export async function smsAlert(code: string, jobId?: string, eventId?: string) {
   const safe = /^[a-z0-9_]{1,80}$/.test(code) ? code : 'sms_internal_error'
@@ -25,6 +26,13 @@ export async function deliverSmsAlerts() {
     // Beyond Resend's 24-hour idempotency window require review, never risk repeated alerts.
     if(alert.first_attempt_at && Date.now()-Date.parse(alert.first_attempt_at)>23*3600_000) {
       const result=await db.from('sms_alerts').update({status:'review'}).eq('id',alert.id); if(result.error) throw result.error; continue
+    }
+    const decision = await checkEmailRecipientPolicy({ to: recipient })
+    if (decision === 'unavailable') continue
+    if (decision !== 'allowed') {
+      const result = await db.from('sms_alerts').update({ status: 'review' }).eq('id', alert.id)
+      if (result.error) throw result.error
+      continue
     }
     if(!alert.first_attempt_at) {
       const result=await db.from('sms_alerts').update({first_attempt_at:new Date().toISOString()}).eq('id',alert.id).is('first_attempt_at',null)

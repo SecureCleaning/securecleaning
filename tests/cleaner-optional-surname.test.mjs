@@ -9,10 +9,17 @@ import { csvCell } from '../src/lib/csvCell.ts'
 
 const source = readFileSync(new URL('../src/lib/cleaners.ts', import.meta.url), 'utf8')
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText
-function harness(existing = [], saveError = null) {
+function harness(existing = [], saveError = null, blockedRows = []) {
   const writes = []
+  const screenedRows = []
   let emails = 0
-  const db = { from: () => {
+  const db = {
+    async rpc(name, { p_candidates }) {
+      assert.equal(name, 'get_cleaner_do_not_deal_import_conflicts')
+      screenedRows.push(...p_candidates)
+      return { data: blockedRows, error: null }
+    },
+    from: () => {
     let saved, operation
     const query = {
       insert(row) { saved = row; operation = 'insert'; writes.push({ operation, row }); return query },
@@ -34,7 +41,7 @@ function harness(existing = [], saveError = null) {
   }
   const module = { exports: {} }
   new Function('require', 'module', 'exports', compiled)((id) => modules[id] ?? {}, module, module.exports)
-  return { ...module.exports, writes, emailCount: () => emails }
+  return { ...module.exports, writes, screenedRows, emailCount: () => emails }
 }
 
 const actor = { id: 'staff-1', username: 'owner', role: 'owner' }
@@ -140,6 +147,37 @@ test('CSV import accepts no business name, preserves blank attribution, imports 
   assert.equal(updated.business_name, undefined)
   assert.equal(updated.lead_source, undefined)
   assert.equal(updated.lead_source_details, undefined)
+  assert.equal(api.emailCount(), 0)
+})
+
+test('CSV import skips blocked inserts and updates while still saving the eligible rows', async () => {
+  const api = harness([{ id: 'blocked-existing', email: 'existing@example.test' }], null, [2, 4])
+  const result = await api.importCleaners([
+    { ...payload, email: 'existing@example.test' },
+    { ...payload, email: 'eligible@example.test' },
+    { ...payload, email: 'different@example.test', alternatePhone: '+61 400 000 009' },
+  ], actor)
+  assert.equal(result.created, 1)
+  assert.equal(result.updated, 0)
+  assert.equal(result.skipped, 2)
+  assert.deepEqual(result.errors, ['Row 2: Cleaner is on the Do Not Deal list.', 'Row 4: Cleaner is on the Do Not Deal list.'])
+  assert.equal(api.screenedRows[0].cleaner_id, 'blocked-existing')
+  assert.equal(api.screenedRows[2].alternate_phone, '+61 400 000 009')
+  assert.equal(api.writes.length, 1)
+  assert.equal(api.writes[0].row[0].email, 'eligible@example.test')
+})
+
+test('CSV import makes no writes when the block list lookup is unavailable', async () => {
+  const api = harness([], null, null)
+  await assert.rejects(api.importCleaners([payload], actor), /Do Not Deal list could not be checked/)
+  assert.equal(api.writes.length, 0)
+})
+
+test('staff see the block on saves while the registration portal receives a general error', async () => {
+  const api = harness([], { code: '23514', message: 'Cleaner is on the Do Not Deal list.' })
+  await assert.rejects(api.createCleaner(payload, actor), /Do Not Deal/)
+  await assert.rejects(api.updateCleaner('cleaner-1', { phone: '0400000000' }, actor), /Do Not Deal/)
+  await assert.rejects(api.createCleaner(payload, { ...actor, role: 'cleaner_portal' }), /^Error: Unable to save your cleaner details\.$/)
   assert.equal(api.emailCount(), 0)
 })
 

@@ -77,6 +77,14 @@ function backend(options = {}) {
     if (path.includes('/admin_staff_accounts?')) { const id = new URL(path).searchParams.get('id'); return json(id ? staffRows.find(row => 'eq.' + row.id === id) : staffRows) }
     if (path.includes('/cleaners?')) return json(cleanerRows.map(c=>({...c,status:options.status ?? 'approved'})))
     if (path.includes('/crm_email_suppressions?')) return json(options.suppressed?[{email_normalized:draft.emails}]:[])
+    if (path.includes('/cleaner_do_not_deal?')) {
+      const params = new URL(path).searchParams
+      const recipients = params.get('email_normalized')
+      assert.equal(params.get('select'), 'id')
+      assert.equal(params.get('limit'), '1')
+      assert.ok(cleanerRows.some(row => recipients === `in.(${row.email},${(options.expectedSender || sender).email})`))
+      return json([])
+    }
     if (path.includes('/cleaner_broadcast_suppressions?')) return json([])
     if (path.includes('/background_email_jobs?')) return json({status:'running'})
     if (path.includes('/cleaner_email_batches?')) return json(batch)

@@ -17,6 +17,7 @@ export default async function AdminCleanersPage() {
         <AdminPageHeader title="Cleaner Database" description="Search and manage cleaner records, compliance notes, staff comments, and email history." />
         <div className="mb-6"><CleanerAccessAdmin /></div>
         <CleanersAdmin
+          canManageDoNotDeal={identity?.role === 'owner'}
           canEmail={Boolean(identity && hasAdminRole(identity.role, 'staff'))}
           canDelete={Boolean(identity && hasAdminRole(identity.role, 'manager'))}
           initialCleaners={data.cleaners}

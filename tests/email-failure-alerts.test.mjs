@@ -47,7 +47,8 @@ function fixture(env = {}, options = {}) {
   vm.runInNewContext(alertSource, {
     exports, process: { env: environment }, Date, AbortSignal,
     console: { error: value => logs.push(value) },
-    require: name => name === 'node:crypto' ? crypto : name === './supabase' ? { getAdminSupabase: () => db } : {},
+    require: name => name === 'node:crypto' ? crypto : name === './supabase' ? { getAdminSupabase: () => db }
+      : name === './emailRecipientPolicy' ? { checkEmailRecipientPolicy: async () => options.decision ?? 'allowed' } : {},
     fetch: async (url, init) => {
       calls.push({ url, init })
       if (options.fetchError) throw Error('PRIVATE TRANSPORT ERROR')
@@ -93,6 +94,19 @@ test('provider rejection does not mark the owner alert sent', async () => {
   await f.module.reportEmailFailure(failure)
   assert.equal(f.rows[0].status, 'pending'); assert.equal(f.calls.length, 1)
 })
+test('a registry block holds the owner alert for review without making a provider request', async () => {
+  const f = fixture({}, { decision: 'blocked' })
+  await f.module.reportEmailFailure(failure)
+  assert.equal(f.rows[0].status, 'review')
+  assert.equal(f.rows[0].lease_token, null)
+  assert.equal(f.calls.length, 0)
+})
+test('a registry outage keeps the owner alert pending and skips provider transport', async () => {
+  const f = fixture({}, { decision: 'unavailable' })
+  await f.module.reportEmailFailure(failure)
+  assert.equal(f.rows[0].status, 'pending')
+  assert.equal(f.calls.length, 0)
+})
 test('missing provider configuration retains queued alerts; preview and local runs never write or send alerts', async () => {
   const f = fixture({ RESEND_API_KEY: '' })
   await f.module.reportEmailFailure({ ...failure, outcome: 'not_sent', code: 'email_service_not_configured' })
@@ -116,13 +130,14 @@ test('failure reporting swallows database outages without exposing raw errors', 
   assert.doesNotMatch(f.logs.join(''), /PRIVATE/)
 })
 
-function sender(response, env = { RESEND_API_KEY: 'synthetic' }, reportError = false) {
+function sender(response, env = { RESEND_API_KEY: 'synthetic' }, reportError = false, decision = 'allowed') {
   const exports = {}, failures = []; let attempts = 0
   vm.runInNewContext(sendSource, {
     exports, Headers, process: { env }, console: { warn() {}, error() {} },
     require: name => name === 'resend' ? { Resend: class { headers = {}; emails = { send: async () => { attempts++; if (response instanceof Error) throw response; return response } } } }
       : name === './siteUrl' ? { getSiteUrl: () => 'https://fixture.invalid' }
-        : name === './emailFailureAlerts' ? { reportEmailFailure: async data => { failures.push(data); if (reportError) throw Error('report failed') } } : {},
+        : name === './emailFailureAlerts' ? { reportEmailFailure: async data => { failures.push(data); if (reportError) throw Error('report failed') } }
+          : name === './emailRecipientPolicy' ? { checkEmailRecipientPolicy: async () => decision } : {},
   })
   return { module: exports, failures, attempts: () => attempts }
 }
@@ -145,6 +160,45 @@ test('unconfigured mail service alerts as not sent; success never creates a fail
   assert.equal(missing.failures[0].outcome, 'not_sent'); assert.equal(missing.attempts(), 0)
   const success = sender({ data: { id: 'sent' } })
   assert.equal((await success.module.sendEmailOrThrow(failure.payload)).id, 'sent'); assert.equal(success.failures.length, 0)
+})
+test('a deliberate recipient policy block creates neither a primary send nor a failure email', async () => {
+  const f = sender({}, undefined, false, 'blocked')
+  await assert.rejects(f.module.sendEmailOrThrow(failure.payload), error => error instanceof f.module.EmailProviderRejectedError && error.outcome === 'not_sent')
+  assert.equal(f.attempts(), 0)
+  assert.equal(f.failures.length, 0)
+})
+
+test('SMS service alerts check the frozen recipient and hold blocked alerts without calling the provider', async () => {
+  const source = compile('lib/smsAlerts')
+  for (const decision of ['allowed', 'blocked', 'unavailable']) {
+    const exports = {}
+    const row = { id: 'sms-alert', code: 'sms_worker_stale', recipient: 'frozen@example.test', status: 'pending', first_attempt_at: null }
+    let sends = 0
+    const db = { from(table) {
+      assert.equal(table, 'sms_alerts')
+      return {
+        select: () => ({ eq: () => ({ order: () => ({ limit: async () => ({ data: [row] }) }) }) }),
+        update: update => {
+          Object.assign(row, update)
+          return { eq: () => ({ is: () => ({ error: null }), error: null }) }
+        },
+      }
+    } }
+    vm.runInNewContext(source, {
+      exports, Date, AbortSignal, process: { env: { VERCEL_ENV: 'production', RESEND_API_KEY: 'synthetic' } },
+      require: name => name === './supabase' ? { getAdminSupabase: () => db }
+        : name === './smsData' ? { smsSettings: async () => ({ alert_email: 'new-owner@example.test' }) }
+          : name === './emailRecipientPolicy' ? { checkEmailRecipientPolicy: async payload => { assert.equal(payload.to, row.recipient); return decision } } : {},
+      fetch: async (_, init) => {
+        sends++
+        assert.deepEqual(JSON.parse(init.body).to, [row.recipient])
+        return { ok: true, json: async () => ({ id: 'synthetic-sms-alert' }) }
+      },
+    })
+    await exports.deliverSmsAlerts()
+    assert.equal(sends, decision === 'allowed' ? 1 : 0)
+    assert.equal(row.status, decision === 'blocked' ? 'review' : decision === 'allowed' ? 'sent' : 'pending')
+  }
 })
 
 test('scheduled owner alerts require worker authentication and still run when SMS is disabled or failing', async () => {

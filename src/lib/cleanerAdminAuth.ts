@@ -19,6 +19,7 @@ export type CleanerAdminAction =
   | 'documentDelete'
   | 'sampleDelete'
   | 'delete'
+  | 'doNotDeal'
 
 const minimumRoleByAction: Record<CleanerAdminAction, AdminRole> = {
   list: 'viewer',
@@ -33,6 +34,7 @@ const minimumRoleByAction: Record<CleanerAdminAction, AdminRole> = {
   documentDelete: 'manager',
   sampleDelete: 'manager',
   delete: 'manager',
+  doNotDeal: 'owner',
 }
 
 export function canAccessCleanerAdminAction(role: AdminRole, action: CleanerAdminAction) {

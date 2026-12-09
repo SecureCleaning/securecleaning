@@ -1,6 +1,7 @@
 import 'server-only'
 import { createHash } from 'node:crypto'
 import { getAdminSupabase } from './supabase'
+import { checkEmailRecipientPolicy } from './emailRecipientPolicy'
 
 type FailureOutcome = 'not_sent' | 'provider_rejected' | 'uncertain'
 type Failure = {
@@ -75,6 +76,14 @@ export async function deliverEmailFailureAlerts(id?: string) {
   if (claimed.error) throw claimed.error
   for (const alert of claimed.data || []) {
     try {
+      const decision = await checkEmailRecipientPolicy({ to: alert.recipient })
+      if (decision === 'unavailable') continue
+      if (decision !== 'allowed') {
+        const saved = await db.from('email_failure_alerts').update({ status: 'review', lease_token: null, lease_until: null })
+          .eq('id', alert.id).eq('lease_token', alert.lease_token)
+        if (saved.error) throw saved.error
+        continue
+      }
       // Deliberately bypass sendEmailOrThrow: alert failures must never trigger new alerts.
       // The payload and owner address remain frozen for all retries under this key.
       const response = await fetch('https://api.resend.com/emails', {

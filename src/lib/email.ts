@@ -12,6 +12,7 @@ import { getAvailabilityAssignee, getAvailabilityConfig } from './availability'
 import { createQuoteCapability, createQuoteBookingHandoffToken } from './quoteBookingAccess'
 import { getQuoteEmailRouting } from './quoteEmailRecipients'
 import { reportEmailFailure } from './emailFailureAlerts'
+import { checkEmailRecipientPolicy } from './emailRecipientPolicy'
 import { bookingSmsSnapshot, recordInspectionEmailSms } from './inspectionSms'
 
 /**
@@ -81,6 +82,12 @@ export async function sendEmailOrThrow(payload: Record<string, unknown>, options
       throw new Error('Email service is not configured. Check RESEND_API_KEY.')
     }
 
+    const decision = await checkEmailRecipientPolicy(payload)
+    if (decision !== 'allowed') {
+      code = `recipient_check_${decision}`
+      throw new EmailProviderRejectedError('The email could not be sent.', undefined, 'not_sent')
+    }
+
     // Resend 3.x forwards request options to fetch without an idempotencyKey adapter.
     // Clone its transport headers so authorization is preserved and no key enters email content.
     const requestHeaders = options ? new Headers(resend.headers) : undefined
@@ -102,15 +109,20 @@ export async function sendEmailOrThrow(payload: Record<string, unknown>, options
     if (!result?.id) throw new Error('Email delivery outcome is uncertain. Check provider activity before retrying.')
     return result
   } catch (error) {
-    // Failure reporting is isolated so callers still receive their original error classification.
-    try { await reportEmailFailure({ payload, outcome, code, idempotencyKey: options?.idempotencyKey }) } catch { /* Preserve the original error. */ }
+    // A block is deliberate. Do not create a second message when the registry stops a send.
+    if (code !== 'recipient_check_blocked') {
+      try { await reportEmailFailure({ payload, outcome, code, idempotencyKey: options?.idempotencyKey }) } catch { /* Preserve the original error. */ }
+    }
     throw error
   }
 }
 
 export class EmailProviderRejectedError extends Error {
-  readonly outcome = 'provider_rejected'
-  constructor(message: string, readonly providerErrorName?: string) { super(message) }
+  constructor(
+    message: string,
+    readonly providerErrorName?: string,
+    readonly outcome: 'provider_rejected' | 'not_sent' = 'provider_rejected',
+  ) { super(message) }
 }
 
 export async function sendEmailWithResult(payload: Record<string, unknown>) {

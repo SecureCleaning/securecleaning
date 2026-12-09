@@ -12,6 +12,8 @@ import RichEmailEditor from '@/components/admin/RichEmailComposer'
 
 import CleanerEmailDetails from '@/components/admin/CleanerEmailDetails'
 import CleanerEmailTemplates from '@/components/admin/CleanerEmailTemplates'
+import { CleanerDoNotDealForm, CleanerDoNotDealList } from '@/components/admin/CleanerDoNotDeal'
+import CleanerDoNotDealBadge from '@/components/cleaners/CleanerDoNotDealBadge'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
   CleanerComment,
@@ -33,6 +35,7 @@ import { createRichEmailContent, hasRichEmailContent, plainTextToEmailHtml } fro
 
 type CleanerDetail = {
   cleaner: CleanerRecord
+  doNotDeal?: boolean
   comments: CleanerComment[]
   emails: CleanerEmail[]
   documents: CleanerDocument[]
@@ -40,6 +43,7 @@ type CleanerDetail = {
 
 type Props = {
   canDelete?: boolean
+  canManageDoNotDeal?: boolean
   canEmail?: boolean
   initialCleaners: CleanerRecord[]
   initialTotal: number
@@ -569,11 +573,13 @@ function statusTone(status: string) {
   return 'bg-blue-100 text-blue-700'
 }
 
-export default function CleanersAdmin({ canDelete = false, canEmail = false, initialCleaners, initialTotal, initialPage, initialPageSize, initialTemplates, initialSelected }: Props) {
+export default function CleanersAdmin({ canDelete = false, canEmail = false, canManageDoNotDeal = false, initialCleaners, initialTotal, initialPage, initialPageSize, initialTemplates, initialSelected }: Props) {
   const [emailComposerOpen, setEmailComposerOpen] = useState(false)
   const [cleaners, setCleaners] = useState(initialCleaners)
   const [templates, setTemplates] = useState(initialTemplates)
   const [selectedDetail, setSelectedDetail] = useState<CleanerDetail | null>(initialSelected)
+  const [isAddingDoNotDeal, setIsAddingDoNotDeal] = useState(false)
+  const [doNotDealRevision, setDoNotDealRevision] = useState(0)
   const [editingId, setEditingId] = useState<string | null>(initialSelected?.cleaner.id ?? null)
   const [duplicateReview, setDuplicateReview] = useState<{ matches: CleanerMatch[]; incoming: CleanerFormState } | null>(null)
   const [form, setForm] = useState<CleanerFormState>(toFormState(initialSelected?.cleaner))
@@ -679,6 +685,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
 
       const detail = {
         cleaner: result.cleaner as CleanerRecord,
+        doNotDeal: result.doNotDeal === true,
         comments: result.comments as CleanerComment[],
         emails: result.emails as CleanerEmail[],
         documents: result.documents as CleanerDocument[],
@@ -734,9 +741,12 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
   }
 
   async function deleteSelectedCleaner() {
-    if (!selectedCleaner || !canDelete || isDeleting || isSaving) return
+    if (!selectedCleaner || !canDelete || isDeleting || isSaving || isAddingDoNotDeal) return
     const cleanerId = selectedCleaner.id
-    const confirmation = window.prompt(`Permanently delete ${getCleanerDisplayName(selectedCleaner)} (${selectedCleaner.email})? This removes the profile, comments and direct email history and cannot be undone. Historical broadcasts remain in the audit history, and this email stays suppressed from future cleaner broadcasts even if it is registered again. Linked sales, offers or uploaded documents still prevent deletion. Type DELETE to confirm.`)
+    const contactRetention = selectedDetail?.doNotDeal
+      ? 'The Do not deal entry remains in place.'
+      : 'This email stays suppressed from future cleaner broadcasts even if it is registered again.'
+    const confirmation = window.prompt(`Permanently delete ${getCleanerDisplayName(selectedCleaner)} (${selectedCleaner.email})? This removes the profile, comments and direct email history and cannot be undone. Historical broadcasts remain in the audit history. ${contactRetention} Linked sales, offers or uploaded documents still prevent deletion. Type DELETE to confirm.`)
     if (confirmation !== 'DELETE') return
     setIsDeleting(true)
     try {
@@ -751,6 +761,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
       setSelectedDetail(null)
       setEditingId(null)
       setForm(toFormState())
+      if (selectedDetail?.doNotDeal) setDoNotDealRevision((current) => current + 1)
       await search(1, pagination.pageSize)
       setStatus({ type: 'success', message: result.deleted ? 'Cleaner permanently deleted.' : 'Cleaner was already removed.' })
     } catch (error) {
@@ -857,6 +868,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
 
   async function saveCleaner(event: Pick<React.FormEvent, 'preventDefault'>, skipReview = false) {
     event.preventDefault()
+    if (isAddingDoNotDeal) return
     if (isDeleting || isSaving) return
     setIsSaving(true)
     setStatus({ type: 'idle', message: '' })
@@ -923,6 +935,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
       setEditingId(cleaner.id)
       setSelectedDetail((current) => ({
         cleaner,
+        doNotDeal: current?.cleaner.id === cleaner.id ? current.doNotDeal : false,
         comments: current?.cleaner.id === cleaner.id ? current.comments : [],
         emails: current?.cleaner.id === cleaner.id ? current.emails : [],
         documents: current?.cleaner.id === cleaner.id ? current.documents : [],
@@ -1097,7 +1110,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
   }
 
   async function previewEmail() {
-    if (!selectedCleaner) return
+    if (!selectedCleaner || selectedDetail?.doNotDeal) return
     setIsPreviewingEmail(true)
     setStatus({ type: 'idle', message: '' })
     try {
@@ -1118,7 +1131,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
 
   async function sendEmail() {
     const fingerprint = emailPreview?.previewFingerprint
-    if (!selectedCleaner || !fingerprint) return
+    if (!selectedCleaner || !fingerprint || selectedDetail?.doNotDeal) return
     setIsSending(true)
     setStatus({ type: 'idle', message: '' })
 
@@ -1176,6 +1189,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
         </div>
       </section>
 
+      {canManageDoNotDeal ? <CleanerDoNotDealList revision={doNotDealRevision} /> : null}
       {canEmail ? <CleanerEmailTemplates onSaved={(saved) => setTemplates((current) => [...current.filter((item) => item.id !== saved.id), ...(saved.is_active ? [saved] : [])].sort((a, b) => a.name.localeCompare(b.name)))} /> : null}
 
       {emailComposerOpen && canEmail ? <CleanerEmailComposer cleaners={cleaners} templates={templates} onClose={() => setEmailComposerOpen(false)} /> : null}
@@ -1426,18 +1440,22 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
                 <h2 className="text-xl font-bold" style={{ color: '#1a2744' }}>
                   {editingId ? [form.firstName, form.lastName].filter(Boolean).join(' ') || 'Cleaner Record' : 'Create Cleaner'}
                 </h2>
-                <p className="text-sm text-gray-600">{editingId ? form.businessName : 'Add a cleaner and save before uploading documents.'}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm text-gray-600">{editingId ? form.businessName : 'Add a cleaner and save before uploading documents.'}</p>
+                  {selectedDetail?.doNotDeal ? <CleanerDoNotDealBadge /> : null}
+                </div>
               </div>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="rounded-lg bg-gray-100 px-4 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-200"
+                  disabled={isAddingDoNotDeal}
+                  className="rounded-lg bg-gray-100 px-4 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-200 disabled:opacity-60"
                 >
                   Close
                 </button>
                 {canDelete && selectedCleaner ? (
-                  <button type="button" onClick={deleteSelectedCleaner} disabled={isDeleting || isSaving || isSending || isUploading || Boolean(deletingDocumentId)} className="rounded-lg border border-red-300 px-4 py-2 text-sm font-semibold text-red-700 disabled:opacity-60">
+                  <button type="button" onClick={deleteSelectedCleaner} disabled={isAddingDoNotDeal || isDeleting || isSaving || isSending || isUploading || Boolean(deletingDocumentId)} className="rounded-lg border border-red-300 px-4 py-2 text-sm font-semibold text-red-700 disabled:opacity-60">
                     {isDeleting ? 'Deleting...' : 'Delete cleaner permanently'}
                   </button>
                 ) : null}
@@ -1445,7 +1463,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
                   <button
                     type="submit"
                     form="cleaner-details-form"
-                    disabled={isSaving || isDeleting}
+                    disabled={isSaving || isDeleting || isAddingDoNotDeal}
                     className="rounded-lg px-5 py-2 text-sm font-bold text-white disabled:opacity-60"
                     style={{ backgroundColor: '#12b76a' }}
                   >
@@ -1461,6 +1479,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
                   <button
                     key={tab.value}
                     type="button"
+                    disabled={isAddingDoNotDeal}
                     onClick={() => setModalTab(tab.value as CleanerModalTab)}
                     className={`rounded-t-lg border px-4 py-2 text-sm font-semibold ${
                       modalTab === tab.value
@@ -1475,6 +1494,22 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
             </div>
 
             <div className="overflow-y-auto p-5">
+              {modalTab === 'details' && canManageDoNotDeal && selectedCleaner && !selectedDetail?.doNotDeal ? (
+                <CleanerDoNotDealForm
+                  key={selectedCleaner.id}
+                  id={selectedCleaner.id}
+                  name={getCleanerDisplayName(selectedCleaner)}
+                  busy={isAddingDoNotDeal}
+                  disabled={isSaving || isDeleting || isSending}
+                  onBusyChange={setIsAddingDoNotDeal}
+                  onAdded={(added) => {
+                    setSelectedDetail((current) => current?.cleaner.id === selectedCleaner.id ? { ...current, doNotDeal: true } : current)
+                    setDoNotDealRevision((current) => current + 1)
+                    setEmailPreview(null)
+                    setStatus({ type: 'success', message: added ? 'Cleaner added to the Do not deal list.' : 'Cleaner is already on the Do not deal list.' })
+                  }}
+                />
+              ) : null}
               {modalTab === 'details' ? (
                 <form id="cleaner-details-form" onSubmit={saveCleaner} className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
                   <p className="mb-4 text-sm text-gray-600">Only first name, email and mobile are required.</p>
@@ -1882,9 +1917,11 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
               <section className="rounded-xl border border-gray-200 bg-white shadow-sm overflow-hidden">
                 <div className="border-b border-gray-100 p-6">
                   <h2 className="text-lg font-bold" style={{ color: '#1a2744' }}>Email Cleaner</h2>
-                  <p className="mt-1 text-sm text-gray-600">Choose a template, edit it, send, and log the result.</p>
-                  {selectedCleaner ? (
+                  {selectedDetail?.doNotDeal ? (
+                    <p className="mt-1 text-sm font-medium text-red-800">Email is blocked by the Do not deal list.</p>
+                  ) : selectedCleaner ? (
                   <>
+                    <p className="mt-1 text-sm text-gray-600">Choose a template, edit it, send, and log the result.</p>
                     <div className="mt-4 grid gap-3 md:grid-cols-2">
                     <label className="space-y-1 text-sm font-medium text-gray-700">
                       Template
@@ -1943,7 +1980,7 @@ export default function CleanersAdmin({ canDelete = false, canEmail = false, ini
           </div>
         </div>
       ) : null}
-      <EmailPreviewModal open={Boolean(emailPreview)} title={emailPreview?.history ? 'Sent cleaner email' : 'Cleaner email preview'} subject={emailPreview?.subject ?? ''} from={emailPreview?.from} to={emailPreview?.to} cc={emailPreview?.cc} replyTo={emailPreview?.replyTo} html={emailPreview?.html ?? ''} sending={isSending} onClose={() => setEmailPreview(null)} onSend={emailPreview?.history ? undefined : () => void sendEmail()} />
+      <EmailPreviewModal open={Boolean(emailPreview)} title={emailPreview?.history ? 'Sent cleaner email' : 'Cleaner email preview'} subject={emailPreview?.subject ?? ''} from={emailPreview?.from} to={emailPreview?.to} cc={emailPreview?.cc} replyTo={emailPreview?.replyTo} html={emailPreview?.html ?? ''} sending={isSending} onClose={() => setEmailPreview(null)} onSend={emailPreview?.history || selectedDetail?.doNotDeal ? undefined : () => void sendEmail()} />
     </div>
   )
 }

@@ -40,6 +40,10 @@ function fixture(options={}) {
     else if(table==='sms_jobs') data=options.already?[{id:id(80)}]:[]
     else if(table==='admin_audit_log') data=null
     else if(table==='crm_email_suppressions') data=options.suppressed?{reason:'unsubscribed'}:null
+    else if(table==='cleaner_do_not_deal') {
+      assert.equal(parsed.searchParams.get('email_normalized'), 'in.(client@example.test,agent@securecleaning.com.au)')
+      data=[]
+    }
     else if(table==='claim_client_crm_communication') data=id(8)
     else if(table==='finalize_client_crm_communication') { finalizations.push(body); data=null }
     else throw new Error('Unexpected fixture request '+table)

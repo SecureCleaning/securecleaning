@@ -758,7 +758,8 @@ export async function sendContractProductBroadcast(actor: ContractProductActor, 
         paused = pause === 'quota'
         break
       }
-      const rejected = error instanceof EmailProviderRejectedError && ['validation_error', 'missing_required_field', 'invalid_access', 'invalid_api_key'].includes(error.providerErrorName || '')
+      const rejected = error instanceof EmailProviderRejectedError && (error.outcome === 'not_sent'
+        || ['validation_error', 'missing_required_field', 'invalid_access', 'invalid_api_key'].includes(error.providerErrorName || ''))
       await db.from('cleaner_broadcast_recipients').update({
         status: rejected ? 'rejected' : 'unknown',
         failure_code: rejected ? 'provider_rejected' : 'provider_outcome_unknown',

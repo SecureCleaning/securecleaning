@@ -143,7 +143,8 @@ export async function continueCleanerEmail(actor: AdminSessionIdentity, requestI
         break
       }
       // Only explicit rejection establishes non-acceptance. Network/SDK-wrapped errors stay unknown.
-      outcome = error instanceof EmailProviderRejectedError && ['validation_error', 'missing_required_field', 'invalid_access', 'invalid_api_key'].includes(error.providerErrorName || '') ? 'failed' : 'unknown'
+      outcome = error instanceof EmailProviderRejectedError && (error.outcome === 'not_sent'
+        || ['validation_error', 'missing_required_field', 'invalid_access', 'invalid_api_key'].includes(error.providerErrorName || '')) ? 'failed' : 'unknown'
     }
     const { error: outcomeError } = await db.rpc('complete_cleaner_email_delivery', {
       p_email_id: entry.id, p_actor_id: actor.id, p_outcome: outcome, p_provider_id: providerId,

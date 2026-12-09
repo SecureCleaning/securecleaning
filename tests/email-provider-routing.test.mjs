@@ -9,10 +9,28 @@ const require = createRequire(import.meta.url)
 const source = ts.transpileModule(readFileSync(new URL('../src/lib/email.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const calendar = {}
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/lib/calendarInvite.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports: calendar, require: name => name === '@/lib/ics' ? ics : {} })
+const registry = { blocked: new Set(), lookups: [], unavailable: false }
+const policy = {}
+const policySource = ts.transpileModule(readFileSync(new URL('../src/lib/emailRecipientPolicy.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+vm.runInNewContext(policySource, { exports: policy, require: name => name !== './supabase' ? {} : { getAdminSupabase: () => ({ from(table) {
+  assert.equal(table, 'cleaner_do_not_deal')
+  return { select(columns) {
+    assert.equal(columns, 'id')
+    return { in(field, addresses) {
+      assert.equal(field, 'email_normalized')
+      registry.lookups.push([...addresses])
+      return { async limit(limit) {
+        assert.equal(limit, 1)
+        return registry.unavailable ? { error: { message: 'PRIVATE REGISTRY ERROR' } }
+          : { data: addresses.some(address => registry.blocked.has(address)) ? [{ id: 'matched' }] : [] }
+      } }
+    } }
+  } }
+} }) } })
 const email = {}
 vm.runInNewContext(source, {
   exports: email,
-  require: name => name === 'resend' ? require('resend') : name === './siteUrl' ? { getSiteUrl: () => 'https://example.test' } : name === './inspectionSms' ? { bookingSmsSnapshot: () => ({}), recordInspectionEmailSms: async () => {} } : name === './calendarInvite' ? calendar : name === './availability' ? { getAvailabilityConfig: async () => ({}), getAvailabilityAssignee: (_, id) => ({ email: `${id}@example.test` }) } : name === '@/lib/htmlEscape' ? { escapeHtml: value => String(value ?? '') } : {},
+  require: name => name === './emailRecipientPolicy' ? policy : name === 'resend' ? require('resend') : name === './siteUrl' ? { getSiteUrl: () => 'https://example.test' } : name === './inspectionSms' ? { bookingSmsSnapshot: () => ({}), recordInspectionEmailSms: async () => {} } : name === './calendarInvite' ? calendar : name === './availability' ? { getAvailabilityConfig: async () => ({}), getAvailabilityAssignee: (_, id) => ({ email: `${id}@example.test` }) } : name === '@/lib/htmlEscape' ? { escapeHtml: value => String(value ?? '') } : {},
   Buffer, Headers,
   process: { env: { RESEND_API_KEY: 're_synthetic_test_key' } }, console,
 })
@@ -41,7 +59,7 @@ test('explicit provider reply-to takes precedence without changing other headers
   try {
     let sent
     globalThis.fetch = async (_, options) => { sent = JSON.parse(options.body); return new Response('{"id":"test"}', { headers: { 'Content-Type': 'application/json' } }) }
-    await email.sendEmailOrThrow({ replyTo: 'legacy@example.test', reply_to: ['explicit@example.test'], headers: { 'X-Test': 'yes' } })
+    await email.sendEmailOrThrow({ to: 'client@example.test', replyTo: 'legacy@example.test', reply_to: ['explicit@example.test'], headers: { 'X-Test': 'yes' } })
     assert.deepEqual(sent.reply_to, ['explicit@example.test'])
     assert.deepEqual(sent.headers, { 'X-Test': 'yes' })
   } finally { globalThis.fetch = saved }
@@ -50,8 +68,44 @@ test('provider rejection retains the definitive-rejection error used by send rec
   const saved = globalThis.fetch
   try {
     globalThis.fetch = async () => new Response('{"message":"Rejected test","name":"validation_error"}', { status: 422, headers: { 'Content-Type': 'application/json' } })
-    await assert.rejects(email.sendEmailOrThrow({ replyTo: 'agent@example.test' }), error => error instanceof email.EmailProviderRejectedError && error.outcome === 'provider_rejected')
+    await assert.rejects(email.sendEmailOrThrow({ to: 'client@example.test', replyTo: 'agent@example.test' }), error => error instanceof email.EmailProviderRejectedError && error.outcome === 'provider_rejected')
   } finally { globalThis.fetch = saved }
+})
+
+test('the same exact normalized registry block applies to every delivery recipient and every attempt', async () => {
+  const saved = globalThis.fetch
+  let sends = 0
+  globalThis.fetch = async () => { sends++; return new Response('{"id":"allowed"}', { headers: { 'Content-Type': 'application/json' } }) }
+  const payload = { to: 'allowed@example.test', cc: ['helper@example.test'], bcc: 'allowed@example.test', replyTo: 'blocked@example.test' }
+  registry.blocked.add('blocked@example.test')
+  const expectNotSent = (error) => error instanceof email.EmailProviderRejectedError && error.outcome === 'not_sent'
+    && error.providerErrorName === undefined && error.message === 'The email could not be sent.'
+  try {
+    for (const field of ['to', 'cc', 'bcc']) {
+      await assert.rejects(email.sendEmailOrThrow({ ...payload, [field]: ['allowed@example.test', ' "Example, Cleaner" < BLOCKED@Example.Test > '] }), expectNotSent)
+      assert.ok(registry.lookups.at(-1).includes('blocked@example.test'))
+    }
+    assert.equal(sends, 0)
+    assert.equal((await email.sendEmailOrThrow(payload)).id, 'allowed')
+    assert.deepEqual(registry.lookups.at(-1), ['allowed@example.test', 'helper@example.test'])
+    registry.blocked.add('helper@example.test')
+    await assert.rejects(email.sendEmailOrThrow(payload), expectNotSent)
+    assert.equal(sends, 1)
+  } finally { globalThis.fetch = saved; registry.blocked.clear() }
+})
+
+test('ambiguous mailboxes and a failed registry check never reach the provider', async () => {
+  const saved = globalThis.fetch
+  let sends = 0
+  globalThis.fetch = async () => { sends++; throw Error('unexpected provider request') }
+  try {
+    for (const to of ['allowed@example.test, Blocked <blocked@example.test>', 'allowed@example.test\r\nBcc: blocked@example.test', '"blocked"@example.test']) {
+      await assert.rejects(email.sendEmailOrThrow({ to }), error => error.outcome === 'not_sent')
+    }
+    registry.unavailable = true
+    await assert.rejects(email.sendEmailOrThrow({ to: 'allowed@example.test' }), error => error.outcome === 'not_sent' && !/PRIVATE|@/.test(error.message))
+    assert.equal(sends, 0)
+  } finally { globalThis.fetch = saved; registry.unavailable = false }
 })
 
 test('booking email attachment survives provider Base64 decoding with correct calendar time and type', async () => {

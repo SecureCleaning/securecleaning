@@ -31,6 +31,11 @@ function backend({ paid = 50000, failLedger = false, status = 'part_paid', state
     const parsed = new URL(url)
     const table = parsed.pathname.split('/').pop()
     if (parsed.hostname === 'api.resend.com') { sent.push(JSON.parse(init.body)); if (providerFailure) throw new Error('Provider timeout'); return json({ id: 'synthetic-send' }) }
+    if (table === 'cleaner_do_not_deal') {
+      assert.equal(parsed.searchParams.get('select'), 'id')
+      assert.equal(parsed.searchParams.get('email_normalized'), 'in.(cleaner@example.test)')
+      return json([])
+    }
     if (table === 'contract_sale_invoice_email_deliveries') {
       if (init.method === 'POST') { if (archiveFailure) return new Response(JSON.stringify({message:'Archive unavailable'}), {status:400}); archived.push(JSON.parse(init.body)); return json({ id: 'archive-1' }) }
       if (init.method === 'PATCH') { Object.assign(archived[0], JSON.parse(init.body)); return new Response(null, { status: 204 }) }

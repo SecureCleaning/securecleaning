@@ -178,6 +178,7 @@ export type CleanerAuditActor = Pick<AdminSessionIdentity, 'id' | 'username'> & 
 
 export type AgentCleanerDetail = {
   cleaner: AgentCleanerRecord
+  doNotDeal?: boolean
   comments: CleanerComment[]
   emails: AgentCleanerEmailHistory[]
   documents: CleanerDocument[]
@@ -201,6 +202,7 @@ const EMAIL_SELECT =
 const DOCUMENT_SELECT =
   'id, cleaner_id, document_type, file_name, storage_path, content_type, size_bytes, expiry_date, notes, uploaded_by, created_at'
 const CLEANER_DOCUMENT_BUCKET = 'cleaner-documents'
+const CLEANER_DO_NOT_DEAL_MESSAGE = 'Cleaner is on the Do Not Deal list.'
 const CLEANER_CSV_COLUMNS: Array<{ key: keyof CleanerRecord; label: string }> = [
   { key: 'business_name', label: 'business_name' },
   { key: 'first_name', label: 'first_name' },
@@ -507,6 +509,13 @@ export async function getCleanerTemplates() {
   return (data ?? []) as CleanerEmailTemplate[]
 }
 
+async function isListedCleaner(cleanerId: string) {
+  const { data, error } = await getAdminSupabase()
+    .from('cleaner_do_not_deal').select('id').eq('cleaner_id', cleanerId).maybeSingle()
+  if (error) throw error
+  return Boolean(data)
+}
+
 export async function getCleanerDetail(cleanerId: string) {
   const db = getAdminSupabase()
   const [{ data: cleaner, error: cleanerError }, { data: comments }, { data: emails }, { data: documents }] = await Promise.all([
@@ -522,6 +531,7 @@ export async function getCleanerDetail(cleanerId: string) {
 
   return {
     cleaner: cleaner as CleanerRecord,
+    doNotDeal: await isListedCleaner(cleanerId),
     comments: (comments ?? []) as CleanerComment[],
     emails: (emails ?? []) as CleanerEmail[],
     documents: (documents ?? []) as CleanerDocument[],
@@ -540,14 +550,16 @@ export async function getCleanerDetailForState(cleanerId: string, state: string)
 
   if (cleanerError || !cleaner) throw new Error('Cleaner not found.')
 
-  const [{ data: comments }, { data: emails }, { data: documents }] = await Promise.all([
+  const [{ data: comments }, { data: emails }, { data: documents }, doNotDeal] = await Promise.all([
     db.from('cleaner_comments').select(COMMENT_SELECT).eq('cleaner_id', cleanerId).order('created_at', { ascending: false }).limit(30),
     db.from('cleaner_emails').select(AGENT_EMAIL_HISTORY_SELECT).eq('cleaner_id', cleanerId).order('created_at', { ascending: false }).limit(30),
     db.from('cleaner_documents').select(DOCUMENT_SELECT).eq('cleaner_id', cleanerId).order('created_at', { ascending: false }).limit(50),
+    isListedCleaner(cleanerId),
   ])
 
   return {
     cleaner: cleaner as AgentCleanerRecord,
+    doNotDeal,
     comments: (comments ?? []) as CleanerComment[],
     emails: (emails ?? []) as AgentCleanerEmailHistory[],
     documents: (documents ?? []) as CleanerDocument[],
@@ -671,7 +683,7 @@ export async function importCleaners(
     skipped: 0,
     errors: [],
   }
-  const prepared: Array<{ payload: CleanerPayload; hasServiceAreas: boolean }> = []
+  const prepared: Array<{ payload: CleanerPayload; hasServiceAreas: boolean; rowNumber: number }> = []
   const seenEmails = new Set<string>()
 
   records.slice(0, 4000).forEach((record, index) => {
@@ -687,6 +699,7 @@ export async function importCleaners(
       prepared.push({
         payload,
         hasServiceAreas: Array.isArray(record.serviceAreas) && cleanServiceAreas(record.serviceAreas).length > 0,
+        rowNumber: index + 2,
       })
     } catch (error) {
       result.skipped += 1
@@ -710,18 +723,35 @@ export async function importCleaners(
   }
 
   const existingByEmail = new Map((existingRows ?? []).map((row) => [String(row.email).toLowerCase(), String(row.id)]))
-  const inserts = prepared.filter(({ payload }) => !existingByEmail.has(payload.email)).map(({ payload }) => ({
+  const { data: conflicts, error: conflictError } = await db.rpc('get_cleaner_do_not_deal_import_conflicts', {
+    p_candidates: prepared.map(({ payload, rowNumber }) => ({
+      row_number: rowNumber,
+      cleaner_id: existingByEmail.get(payload.email) ?? null,
+      email: payload.email,
+      phone: payload.phone,
+      alternate_phone: payload.alternatePhone ?? null,
+    })),
+  })
+  if (conflictError || !Array.isArray(conflicts)) throw new Error('The Do Not Deal list could not be checked. Try the import again.')
+  const blockedRows = new Set<number>(conflicts)
+  const eligible = prepared.filter(({ rowNumber }) => {
+    if (!blockedRows.has(rowNumber)) return true
+    result.skipped += 1
+    result.errors.push(`Row ${rowNumber}: ${CLEANER_DO_NOT_DEAL_MESSAGE}`)
+    return false
+  })
+  const inserts = eligible.filter(({ payload }) => !existingByEmail.has(payload.email)).map(({ payload }) => ({
     ...toDbPayload(payload),
     status: payload.status ?? 'lead',
     services: payload.services ?? [],
     service_areas: payload.serviceAreas ?? [],
   }))
-  const updates = prepared.filter(({ payload }) => existingByEmail.has(payload.email))
+  const updates = eligible.filter(({ payload }) => existingByEmail.has(payload.email))
 
   for (const chunk of chunkArray(inserts, 500)) {
     const { error } = await db.from('cleaners').insert(chunk)
     if (error) {
-      throw error
+      throwCleanerSaveError(error, actor)
     }
     result.created += chunk.length
   }
@@ -755,7 +785,10 @@ export async function importCleaners(
   return result
 }
 
-function throwCleanerSaveError(error: { code?: string; message?: string }): never {
+function throwCleanerSaveError(error: { code?: string; message?: string }, actor: CleanerAuditActor): never {
+  if (error.code === '23514' && error.message === CLEANER_DO_NOT_DEAL_MESSAGE) {
+    throw new Error(actor.role === 'cleaner_portal' ? 'Unable to save your cleaner details.' : CLEANER_DO_NOT_DEAL_MESSAGE)
+  }
   if (error.code === '23505' && error.message?.includes('idx_cleaners_email_unique')) {
     throw new Error('A cleaner with this email address is already on file. Search the Cleaner Database by email and edit the existing record instead of creating another. Email addresses are matched regardless of capital letters.')
   }
@@ -778,7 +811,7 @@ export async function createCleaner(payload: CleanerPayload, actor: CleanerAudit
     .select(CLEANER_SELECT)
     .single()
 
-  if (error) throwCleanerSaveError(error)
+  if (error) throwCleanerSaveError(error, actor)
   await writeAuditLog('cleaner', data.id, 'cleaner.created', withActorDetails(actor, { email: data.email }))
   return data as CleanerRecord
 }
@@ -794,7 +827,7 @@ export async function updateCleaner(cleanerId: string, payload: Partial<CleanerP
     .select(CLEANER_SELECT)
     .single()
 
-  if (error) throwCleanerSaveError(error)
+  if (error) throwCleanerSaveError(error, actor)
   await writeAuditLog('cleaner', cleanerId, 'cleaner.updated', withActorDetails(actor, {
     fields: Object.keys(updatePayload).filter((key) => updatePayload[key as keyof typeof updatePayload] !== undefined),
   }))
@@ -1038,6 +1071,7 @@ async function prepareCleanerEmail(payload: CleanerEmailInput) {
   const detail = payload.state
     ? await getCleanerDetailForState(payload.cleanerId, payload.state)
     : await getCleanerDetail(payload.cleanerId)
+  if (detail.doNotDeal) throw new Error('Email is blocked for this cleaner.')
   const cleaner = detail.cleaner
   const subject = applyTemplateTokens(cleanString(payload.subject, 240), cleaner)
   let requestedContent: RichEmailContent
@@ -1146,8 +1180,8 @@ export async function sendCleanerEmail(payload: CleanerEmailInput) {
     providerMessageId = getProviderMessageId(response)
     if (!providerMessageId) throw new Error('Missing provider confirmation.')
   } catch (error) {
-    outcome = error instanceof EmailProviderRejectedError &&
-      ['validation_error', 'missing_required_field', 'invalid_access', 'invalid_api_key', 'rate_limit_exceeded'].includes(error.providerErrorName || '')
+    outcome = error instanceof EmailProviderRejectedError && (error.outcome === 'not_sent'
+      || ['validation_error', 'missing_required_field', 'invalid_access', 'invalid_api_key', 'rate_limit_exceeded'].includes(error.providerErrorName || ''))
       ? 'failed' : 'unknown'
   }
   // Persistence and audit errors must never convert accepted delivery into retryable failure.

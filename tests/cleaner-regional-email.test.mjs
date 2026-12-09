@@ -32,6 +32,15 @@ function backend(options = {}) {
       data = options.missingConfirmation ? {} : { id: 'provider-id' }
     }
     else if (table === 'cleaners') data = { id: draft.cleanerId, email: 'cleaner@example.test', contact_name: 'Test Cleaner', business_name: 'Test Company', state: 'NSW', services: [] }
+    else if (table === 'cleaner_do_not_deal') {
+      if (url.searchParams.has('cleaner_id')) {
+        assert.equal(url.searchParams.get('cleaner_id'), `eq.${draft.cleanerId}`)
+        data = options.listed ? { id: 'do-not-deal-entry' } : null
+      } else {
+        assert.equal(url.searchParams.get('email_normalized'), 'in.(cleaner@example.test,agent@securecleaning.com.au)')
+        data = []
+      }
+    }
     else if (table === 'availability_private_config') data = { content: JSON.stringify({ assignees: [{ id: 'assignee-test', name: 'NSW Agent', city: 'sydney', active: true, email: 'legacy@example.test', ...options.assignee }] }) }
     else if (table === 'admin_staff_accounts') data = url.searchParams.has('id') ? accounts.find(a => 'eq.' + a.id === url.searchParams.get('id')) : accounts
     else if (table === 'cleaner_emails' && init.method === 'POST') {
@@ -62,6 +71,21 @@ test('regional cleaner preview uses linked Team Access signature and cleaner-spe
     assert.match(preview.html, /Agent Name/)
     assert.doesNotMatch(preview.text, /legacy@example/)
     assert.ok(preview.previewFingerprint)
+  } finally { globalThis.fetch = saved }
+})
+test('a listed cleaner stops regional and admin preview or send before delivery is reserved', async () => {
+  const saved = globalThis.fetch
+  try {
+    for (const input of [draft, { ...draft, state: undefined, actor: owner, senderStaffId: agentId }]) {
+      globalThis.fetch = backend().fetch
+      const oldPreview = await previewCleanerEmail(input)
+      const blocked = backend({ listed: true })
+      globalThis.fetch = blocked.fetch
+      await assert.rejects(previewCleanerEmail(input), /Email is blocked for this cleaner/)
+      await assert.rejects(sendCleanerEmail({ ...input, previewFingerprint: oldPreview.previewFingerprint }), /Email is blocked for this cleaner/)
+      assert.equal(blocked.archived, undefined)
+      assert.equal(blocked.sent.length, 0)
+    }
   } finally { globalThis.fetch = saved }
 })
 test('regional preview rejects inactive/out-of-region/unlinked/incomplete senders and sender spoofing', async () => {
