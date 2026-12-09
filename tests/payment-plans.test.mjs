@@ -48,10 +48,10 @@ test('settled plans have zero debt; inconsistent amounts and multiple active pla
   assert.equal(group.outstandingCents,0);assert.ok(group.plans.every(row=>/Multiple/.test(row.issue)))
 })
 test('statement combines sites and exact instalment amounts but omits internal client identity and proposed schedules', () => {
-  const group=policy.groupPaymentPlans([record({cleanerName:'Cleaner <script>',contactName:'Casey <script>'}),record({id:id(11),saleId:id(21),productCode:'C-21'}),record({id:id(12),status:'awaiting_acceptance',productCode:'PROPOSED'})],'2026-12-09')[0]
+  const group=policy.groupPaymentPlans([record({cleanerName:'Cleaner <script>',contactName:'Casey<script> Morgan'}),record({id:id(11),saleId:id(21),productCode:'C-21'}),record({id:id(12),status:'awaiting_acceptance',productCode:'PROPOSED'})],'2026-12-09')[0]
   const mail=emailTemplate.paymentPlanStatementEmail(group,'2026-12-09','Kind regards,\nStaff <name>')
   assert.match(mail.html,/C-20/);assert.match(mail.html,/C-21/);assert.match(mail.html,/\$360\.00/)
-  assert.match(mail.html,/Casey &lt;script&gt;/);assert.doesNotMatch(mail.html,/<script>|PRIVATE|PROPOSED/)
+  assert.match(mail.html,/Hi Casey&lt;script&gt;,/);assert.doesNotMatch(mail.html,/<script>|PRIVATE|PROPOSED/)
   assert.match(mail.text,/9 Dec 2026 \| Scheduled \$100\.00 \| Paid \$20\.00 \| Remaining \$80\.00/)
 })
 
@@ -199,5 +199,20 @@ test('copying the recipient never creates a duplicate CC and edited wording cann
     if(uncertain)await assert.rejects(f.send(second,{...edits,requestId:id(51)}),/already attempted/)
     else assert.equal((await f.send(second,{...edits,requestId:id(51)})).alreadySent,true)
     assert.equal(f.sends.length,1);assert.equal(f.deliveries.length,1)
+  }
+})
+
+
+test('statement greeting uses only the contact first name in preview, sent HTML and text, with a neutral missing-name fallback',async()=>{
+  for(const [contactName,firstName] of [['Simone Care','Simone'],['  Simone   Care  ','Simone'],["Anne-Marie O'Neil",'Anne-Marie'],["O'Neil Smith","O'Neil"],['','there'],['   ','there']]){
+    const f=fixture({records:[record({contactName})]}),preview=await f.preview()
+    const escaped=firstName.replace(/'/g,'&#039;')
+    assert.ok(preview.html.includes(`<p>Hi ${escaped},</p>`))
+    assert.equal(preview.text.split('\n')[0],`Hi ${firstName},`)
+    assert.doesNotMatch(preview.html,/Hi Example Cleaner,/)
+    await f.send(preview)
+    assert.equal(f.sends[0].payload.html,preview.html)
+    assert.equal(f.sends[0].payload.text,preview.text)
+    assert.equal(f.records[0].contactName,contactName)
   }
 })
