@@ -20,6 +20,15 @@ import { getStaffAccountProfileById, listStaffAccounts, type StaffAccount } from
 import { getAdminSupabase } from '@/lib/supabase'
 import { parseRichEmailContent, richEmailFingerprint, sanitizeRichEmailHtml } from '@/lib/richEmailServer'
 import type { RichEmailContent } from '@/lib/richEmailContent'
+import {
+  applyBroadcastProductOffers,
+  broadcastMoney,
+  broadcastOffersFromSnapshots,
+  broadcastPurchasePriceHtml,
+  broadcastPurchasePriceText,
+  parseBroadcastProductOffers,
+  type BroadcastProductOffer,
+} from '@/lib/contractProductBroadcastOffers'
 
 type BroadcastProduct = {
   industry?: string
@@ -33,6 +42,7 @@ type BroadcastProduct = {
   timePreference: string
   annualValueIncGstCents: number
   purchasePriceIncGstCents: number
+  offerPriceIncGstCents?: number
   startDate: string
 }
 
@@ -78,7 +88,34 @@ function getVerifiedFromAddress(value: string) {
 }
 
 function money(cents: number) {
-  return new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD', maximumFractionDigits: 0 }).format(cents / 100)
+  return broadcastMoney(cents)
+}
+
+function readProductOffers(value: unknown) {
+  try { return parseBroadcastProductOffers(value) } catch (error) {
+    throw new ContractProductError(error instanceof Error ? error.message : 'Check the special prices for this email.')
+  }
+}
+
+function applyProductOffers(products: BroadcastProduct[], offers: BroadcastProductOffer[]) {
+  try { return applyBroadcastProductOffers(products, offers) } catch (error) {
+    throw new ContractProductError(error instanceof Error ? error.message : 'Check the special prices for this email.', 409)
+  }
+}
+
+async function getSavedBroadcastProducts(campaignId: string) {
+  const { data, error } = await getAdminSupabase().from('cleaner_broadcast_campaign_products')
+    .select('product_id, product_snapshot').eq('campaign_id', campaignId)
+  if (error) throw error
+  const products = (data ?? []).map((row) => row.product_snapshot as BroadcastProduct)
+  if (!products.length) throw new ContractProductError('Saved broadcast products are unavailable. Review this request before sending.', 409)
+  return products
+}
+
+function assertSavedProductOffers(products: BroadcastProduct[], offers: BroadcastProductOffer[]) {
+  if (JSON.stringify(broadcastOffersFromSnapshots(products)) !== JSON.stringify(offers)) {
+    throw new ContractProductError('This send request ID belongs to different special prices. Its saved prices cannot be changed.', 409)
+  }
 }
 
 function assertBroadcastState(actor: ContractProductActor, value: unknown) {
@@ -337,6 +374,7 @@ function broadcastDraftFingerprint(input: Record<string, unknown>, values: {
   const cleanerEmails = typeof input.cleanerEmails === 'string'
     ? input.cleanerEmails.split(/[,;\n]+/).map((email) => email.trim().toLowerCase()).filter(Boolean).sort()
     : []
+  const productOffers = readProductOffers(input.productOffers)
   return richEmailFingerprint({
     subject: values.subject,
     html: values.intro.html,
@@ -346,6 +384,8 @@ function broadcastDraftFingerprint(input: Record<string, unknown>, values: {
       recipientMode: values.recipientMode,
       senderId: values.senderId,
       productIds,
+      // Omit for legacy broadcasts so their preview fingerprints remain valid.
+      ...(productOffers.length ? { productOffers } : {}),
       cleanerId: clean(input.cleanerId, 80),
       cleanerEmails,
     }),
@@ -372,17 +412,19 @@ export async function listEligibleContractProductBroadcastCleaners(
 }
 
 export async function previewContractProductBroadcast(actor: ContractProductActor, input: Record<string, unknown>) {
+  const productOffers = readProductOffers(input.productOffers)
   const state = assertBroadcastState(actor, input.state)
   const recipientMode = getRecipientMode(input.recipientMode)
   const subject = clean(input.subject, 240) || defaultBroadcastSubject(state)
   const intro = getBroadcastIntro(input, state)
   assertSupportedBroadcastTemplateFields(subject, intro.text, intro.html)
-  const [products, recipients, sender, jobsUrl] = await Promise.all([
+  const [availableProducts, recipients, sender, jobsUrl] = await Promise.all([
     getBroadcastProducts(actor, state, input.productIds),
     getEligibleCleaners(state),
     resolveBroadcastSender(actor, input.senderStaffId),
     getBroadcastJobsUrl(state),
   ])
+  const products = applyProductOffers(availableProducts, productOffers)
   const selectedRecipients = selectBroadcastRecipients(recipients, recipientMode, input.cleanerId, input.cleanerEmails)
   if (selectedRecipients.length === 0) {
     throw new ContractProductError('No eligible cleaners were found for this state.', 409)
@@ -457,15 +499,16 @@ function buildBroadcastHtml(input: {
       <h2 style="font-size:18px;margin:8px 0;color:#172033;">${escapeHtml(product.heading)}</h2>
       <p style="margin:4px 0;color:#475569;">${escapeHtml(product.frequency.replaceAll('_', ' '))} · ${escapeHtml(product.timePreference.replaceAll('_', ' '))}</p>
       <p style="margin:10px 0 0;"><strong>Annual contract value:</strong> ${money(product.annualValueIncGstCents)} inc GST<br>
-      <strong>Purchase price:</strong> ${money(product.purchasePriceIncGstCents)} inc GST</p>
+      ${broadcastPurchasePriceHtml(product)}</p>
     </div>`).join('')
   return `
-    <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;color:#172033;">
+    <div lang="en" dir="ltr" style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;color:#172033;">
       <div style="background:#1a2744;padding:24px;"><h1 style="color:white;margin:0;font-size:23px;">Secure Cleaning</h1></div>
       <div style="padding:26px 24px;">
         <p>Hi ${escapeHtml(input.cleaner.firstName)},</p>
         <div style="line-height:1.6;">${messageHtml}</div>
         ${cards}
+        ${input.products.some((product) => product.offerPriceIncGstCents !== undefined) ? '<p style="font-size:14px;line-height:1.5;">Special prices apply to this email only and are subject to availability. Reply with the contract reference to discuss an offer. The available-jobs page shows standard prices.</p>' : ''}
         <p style="margin:26px 0;"><a href="${escapeHtml(input.jobsUrl)}" style="display:inline-block;background:#16a34a;color:white;padding:13px 20px;border-radius:7px;text-decoration:none;font-weight:700;">View all available jobs</a></p>
         <p>Kind regards,<br><br>${escapeHtml(input.sender.displayName)}<br>${escapeHtml(input.sender.jobTitle)}<br>Secure Cleaning<br>${escapeHtml(input.sender.phone)}<br>${escapeHtml(input.sender.email)}</p>
       </div>
@@ -490,12 +533,13 @@ function buildBroadcastText(input: {
     product.heading,
     `${product.frequency.replaceAll('_', ' ')} · ${product.timePreference.replaceAll('_', ' ')}`,
     `Annual contract value: ${money(product.annualValueIncGstCents)} inc GST`,
-    `Purchase price: ${money(product.purchasePriceIncGstCents)} inc GST`,
+    broadcastPurchasePriceText(product),
   ].join('\n')).join('\n\n')
   return [
     `Hi ${input.cleaner.firstName},`,
     renderBroadcastTemplate(input.introText, input),
     products,
+    ...(input.products.some((product) => product.offerPriceIncGstCents !== undefined) ? ['Special prices apply to this email only and are subject to availability. Reply with the contract reference to discuss an offer. The available-jobs page shows standard prices.'] : []),
     `View all available jobs: ${input.jobsUrl}`,
     `Kind regards,\n\n${input.sender.displayName}\n${input.sender.jobTitle}\nSecure Cleaning\n${input.sender.phone}\n${input.sender.email}`,
     `These opportunities were sent because your cleaner profile is registered in ${input.products[0].state}.`,
@@ -510,6 +554,7 @@ function providerId(response: unknown) {
 }
 
 export async function sendContractProductBroadcast(actor: ContractProductActor, input: Record<string, unknown>, processInWorker = false, resume = false) {
+  const productOffers = readProductOffers(input.productOffers)
   if (!processInWorker) requireBackgroundEmailWorker()
   const sender = await resolveBroadcastSender(actor, input.senderStaffId)
   const idempotencyKey = clean(input.idempotencyKey, 100)
@@ -564,6 +609,8 @@ export async function sendContractProductBroadcast(actor: ContractProductActor, 
         throw new ContractProductError('This send request ID belongs to a different cleaner selection.', 409)
       }
     }
+    products = await getSavedBroadcastProducts(campaignId)
+    assertSavedProductOffers(products, productOffers)
     campaign = existingCampaign
     if (campaign.status !== 'sending') {
       return {
@@ -573,10 +620,6 @@ export async function sendContractProductBroadcast(actor: ContractProductActor, 
     }
     delivery = existingCampaign.delivery_snapshot
     if (!delivery?.sender || !delivery.jobsUrl || !delivery.fromAddress) throw new ContractProductError('This older or incomplete broadcast cannot be resumed. Check delivery history before starting another send.', 409)
-    const { data: snapshotRows, error: snapshotError } = await db.from('cleaner_broadcast_campaign_products')
-      .select('product_id, product_snapshot').eq('campaign_id', campaignId)
-    if (snapshotError) throw snapshotError
-    products = (snapshotRows ?? []).map((row) => row.product_snapshot as BroadcastProduct)
     const requestedIds = Array.isArray(input.productIds)
       ? new Set(input.productIds.filter((id): id is string => typeof id === 'string')) : new Set<string>()
     if (requestedIds.size > 0 && (requestedIds.size !== products.length || products.some((product) => !requestedIds.has(product.id)))) {
@@ -592,7 +635,7 @@ export async function sendContractProductBroadcast(actor: ContractProductActor, 
     if (selectedRecipients.some((cleaner) => !cleaner.unsubscribeToken)) {
       throw new ContractProductError('One or more cleaner records are missing email preference details.', 409)
     }
-    products = newProducts
+    products = applyProductOffers(newProducts, productOffers)
     const { data: campaignIdValue, error: campaignError } = await db.rpc('create_cleaner_broadcast_campaign_v3', {
       p_idempotency_key: idempotencyKey,
       p_state: state,
@@ -610,6 +653,9 @@ export async function sendContractProductBroadcast(actor: ContractProductActor, 
     })
     if (campaignError || !campaignIdValue) throw campaignError ?? new Error('Campaign was not created.')
     campaignId = String(campaignIdValue)
+    // A concurrent request can win the same idempotency key. Never replace its prices.
+    products = await getSavedBroadcastProducts(campaignId)
+    assertSavedProductOffers(products, productOffers)
     delivery = { sender: senderOption(sender as StaffAccount), jobsUrl: await getBroadcastJobsUrl(state), fromAddress: getVerifiedFromAddress(process.env.FROM_EMAIL ?? 'quotes@securecleaning.com.au') }
     const { error: campaignSnapshotError } = await db.from('cleaner_broadcast_campaigns').update({
       delivery_snapshot: delivery,
@@ -736,6 +782,7 @@ export async function sendContractProductBroadcast(actor: ContractProductActor, 
         replyTo: deliverySender.email,
         subject: finalSubject,
         html: finalHtml,
+        text: finalText,
         headers: {
           'List-Unsubscribe': `<${getSiteUrl()}/api/cleaner-email-preferences/unsubscribe?token=${encodeURIComponent(cleaner.unsubscribeToken)}>`,
           'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
@@ -852,12 +899,14 @@ export async function continueContractProductBroadcast(actor: ContractProductAct
     .select('state,subject_snapshot,intro_snapshot,intro_html_snapshot,intro_document_snapshot,recipient_mode,target_cleaner_id,sender_staff_id,id')
     .eq('idempotency_key', idempotencyKey).eq('created_by_staff_id', actor.id).maybeSingle()
   if (error || !campaign) throw new ContractProductError('Broadcast request not found. Check history before starting another send.', 404)
+  const savedProducts = await getSavedBroadcastProducts(String(campaign.id))
   const recipientEmails = campaign.recipient_mode === 'multiple' ? await readEmailPages((from, to) => db.from('cleaner_broadcast_recipients')
     .select('to_email').eq('campaign_id', campaign.id).order('id').range(from, to)) : []
   const draft = { idempotencyKey, state: campaign.state, subject: campaign.subject_snapshot, intro: campaign.intro_snapshot,
     introHtml: campaign.intro_html_snapshot, introDocument: campaign.intro_document_snapshot,
     recipientMode: campaign.recipient_mode, cleanerId: campaign.target_cleaner_id,
-    cleanerEmails: recipientEmails.map(row => row.to_email).join(','), senderStaffId: campaign.sender_staff_id }
+    cleanerEmails: recipientEmails.map(row => row.to_email).join(','), senderStaffId: campaign.sender_staff_id,
+    productOffers: broadcastOffersFromSnapshots(savedProducts) }
   const state = assertBroadcastState(actor, draft.state)
   const intro = getBroadcastIntro(draft, state)
   const previewFingerprint = broadcastDraftFingerprint(draft, { state, recipientMode: getRecipientMode(draft.recipientMode), senderId: draft.senderStaffId, subject: draft.subject, intro })

@@ -1,6 +1,8 @@
 'use client'
 
 import BroadcastCleanerPicker from '@/components/admin/BroadcastCleanerPicker'
+import BroadcastSpecialPrices from '@/components/admin/BroadcastSpecialPrices'
+import { broadcastOfferDraft } from '@/lib/contractProductBroadcastOffers'
 
 import ContractNotes from '@/components/admin/ContractNotes'
 
@@ -141,6 +143,7 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
   const [messageTone, setMessageTone] = useState<ActionToastTone>('success')
   const [broadcastState, setBroadcastState] = useState('VIC')
   const [broadcastProducts, setBroadcastProducts] = useState<string[]>([])
+  const [broadcastOfferPrices, setBroadcastOfferPrices] = useState<Record<string, string>>({})
   const [broadcastSubject, setBroadcastSubject] = useState('')
   const [broadcastIntro, setBroadcastIntro] = useState('')
   const [broadcastIntroHtml, setBroadcastIntroHtml] = useState('')
@@ -216,6 +219,10 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
     : Math.round(previewAnnualValue * 0.5)
   const filtered = useMemo(() => (data?.products ?? []).filter((product) => filter === 'all' || product.status === filter), [data, filter])
   const stateProducts = (data?.products ?? []).filter((product) => product.state === broadcastState && product.status === 'available')
+  const broadcastOfferProducts = stateProducts.filter((product) => !broadcastProducts.length || broadcastProducts.includes(product.id))
+    .map((product) => ({ ...product, purchasePriceIncGstCents: Math.round(product.purchasePriceExGstCents * 1.1) }))
+  const offerDraft = broadcastOfferDraft(broadcastOfferProducts, broadcastOfferPrices)
+  const hasOfferErrors = Object.keys(offerDraft.errors).length > 0
   const stateJobsUrl = data?.jobsUrl
     ? `${data.jobsUrl}${data.jobsUrl.includes('?') ? '&' : '?'}state=${encodeURIComponent(broadcastState)}`
     : ''
@@ -315,10 +322,12 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
   }
 
   async function previewBroadcast() {
+    if (hasOfferErrors) return
     try {
       const result = await action('broadcast.preview', {
         state: broadcastState,
         productIds: broadcastProducts,
+        productOffers: offerDraft.offers,
         recipientMode: broadcastRecipientMode,
         cleanerId: broadcastCleanerId,
         cleanerEmails: broadcastCleanerEmails,
@@ -353,6 +362,7 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
         if (!result.inProgress) {
           sessionStorage.removeItem('cleaner-broadcast-request')
           setBroadcastRequestId(''); setBroadcastPreview(null)
+          setBroadcastOfferPrices({})
           void load(selectedId)
         }
       })
@@ -367,13 +377,14 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
   }
 
   async function sendBroadcast() {
-    if (broadcastRequestId || queue.running || !broadcastPreview || !window.confirm(`Send this broadcast to ${broadcastPreview.recipientCount} eligible cleaners?`)) return
+    if (broadcastRequestId || queue.running || hasOfferErrors || !broadcastPreview || !window.confirm(`Send this broadcast to ${broadcastPreview.recipientCount} eligible cleaners?${offerDraft.offers.length ? ` It includes ${offerDraft.offers.length} special offer price(s), for this email only.` : ''}`)) return
     const requestId = crypto.randomUUID()
     sessionStorage.setItem('cleaner-broadcast-request', requestId)
     setBroadcastRequestId(requestId)
     try {
       const result = await action('broadcast.send', {
         state: broadcastState, productIds: broadcastProducts, subject: broadcastSubject, intro: broadcastIntro,
+        productOffers: offerDraft.offers,
         introHtml: broadcastIntroHtml, introDocument: broadcastIntroDocument,
         recipientMode: broadcastRecipientMode, cleanerId: broadcastCleanerId, cleanerEmails: broadcastCleanerEmails,
         senderStaffId: broadcastSenderId, idempotencyKey: requestId, previewFingerprint: broadcastPreview.previewFingerprint,
@@ -474,14 +485,14 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
         <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm"><div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="text-lg font-bold">Cleaner scope preview</h3><p className="mt-1 text-sm text-gray-600">This independent snapshot excludes the client identity, exact address, postcode, quote reference, pricing calculations, and security notes.</p></div>{selected.status === 'draft' || selected.status === 'withdrawn' ? <button type="button" onClick={() => void refreshScope()} disabled={Boolean(busy)} className="rounded-lg border border-teal-700 px-3 py-2 text-sm font-semibold text-teal-700 disabled:opacity-60">{busy === 'product.refresh-scope' ? 'Refreshing...' : 'Refresh from winning quote'}</button> : null}</div><div className="mt-4 grid gap-3 sm:grid-cols-2">{selected.cleanerScopeSnapshot.rooms.map((room, index) => <div key={`${room.type}-${index}`} className="rounded-xl border border-gray-200 p-4"><h4 className="font-semibold">{room.label} · Qty {room.quantity}</h4><p className="mt-1 text-xs text-gray-500">{room.size > 0 ? `${room.size} sqm each · ` : ''}Floor {room.floor}</p>{room.description ? <p className="mt-2 text-sm text-gray-600">{room.description}</p> : null}<ul className="mt-2 space-y-1 text-sm text-gray-600">{room.tasks.map((task, taskIndex) => { const display = cleanerTaskDisplay(task); return <li key={`${display.label}-${taskIndex}`} className="flex justify-between gap-3"><span>{display.label}</span><strong className="shrink-0 text-xs">{display.cadence}</strong></li> })}</ul>{(room.selectedOptions ?? []).length > 0 ? <div className="mt-3 border-t border-gray-100 pt-2 text-xs text-gray-600"><strong className="uppercase text-gray-500">Selected for this area</strong><ul className="mt-1 list-disc pl-4">{room.selectedOptions?.map((option) => <li key={option}>{option}</li>)}</ul></div> : null}</div>)}</div></section>
         <div className="sticky bottom-4 flex flex-wrap items-center justify-end gap-3 rounded-xl border border-gray-200 bg-white/95 p-4 shadow-lg">{selected.status === 'available' ? <><span className="mr-auto text-sm text-gray-600">Withdraw this listing before editing or publishing a new version.</span><button type="button" onClick={() => void withdraw()} disabled={Boolean(busy)} className="rounded-lg border border-red-200 px-5 py-3 font-semibold text-red-700">Withdraw</button></> : selected.status === 'draft' || selected.status === 'withdrawn' ? <><button type="button" onClick={() => void save()} disabled={Boolean(busy)} className="rounded-lg bg-gray-900 px-5 py-3 font-semibold text-white disabled:opacity-60">{busy === 'product.update' ? 'Saving...' : 'Save draft'}</button><button type="button" onClick={() => void publish()} disabled={Boolean(busy)} className="rounded-lg bg-green-600 px-5 py-3 font-semibold text-white disabled:opacity-60">Publish</button></> : <span className="text-sm text-gray-600">This product is locked while {selected.status}.</span>}</div>
       </main> : <div className="rounded-2xl border border-gray-200 bg-white p-8 text-center text-gray-500">Close a CRM opportunity as won to create the first product.</div>}
-    </div> : <div className="grid gap-5 lg:grid-cols-[minmax(0,1.35fr)_minmax(320px,0.65fr)]">
-      <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
+    </div> : <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.35fr)_minmax(320px,0.65fr)]">
+      <section className="min-w-0 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
         <h2 className="text-xl font-bold">Email available jobs</h2>
         <p className="mt-1 text-sm text-gray-600">Send to one cleaner, a selected group, or every eligible cleaner in a state. Every email includes the selected products and the state-filtered available-jobs link.</p>
 
-        {broadcastRequestId ? <div role="status" className="my-3 rounded-lg bg-blue-50 p-3 text-sm"><p>{broadcastDelivery?.deliveryMessage || 'Send request saved. Check its delivery status before starting another broadcast.'}</p><button type="button" disabled={queue.running || Boolean(busy)} onClick={() => void watchBroadcast(broadcastRequestId)} className="mt-2 rounded border px-3 py-2">{queue.running ? 'Checking delivery...' : 'Check delivery status'}</button>{!queue.running ? <button type="button" disabled={Boolean(busy)} onClick={() => void continueBroadcast(broadcastRequestId)} className="ml-3 rounded border px-3 py-2">Resume unsent recipients</button> : null}<button type="button" disabled={queue.running || Boolean(busy)} onClick={() => { if (window.confirm('Start a separate broadcast? Check history first. This does not cancel the previous request and could send duplicate emails.')) { sessionStorage.removeItem('cleaner-broadcast-request'); setBroadcastRequestId(''); setBroadcastPreview(null) } }} className="ml-3">Start a new broadcast</button></div> : null}
+        {broadcastRequestId ? <div role="status" className="my-3 rounded-lg bg-blue-50 p-3 text-sm"><p>{broadcastDelivery?.deliveryMessage || 'Send request saved. Check its delivery status before starting another broadcast.'}</p><button type="button" disabled={queue.running || Boolean(busy)} onClick={() => void watchBroadcast(broadcastRequestId)} className="mt-2 rounded border px-3 py-2">{queue.running ? 'Checking delivery...' : 'Check delivery status'}</button>{!queue.running ? <button type="button" disabled={Boolean(busy)} onClick={() => void continueBroadcast(broadcastRequestId)} className="ml-3 rounded border px-3 py-2">Resume unsent recipients</button> : null}<button type="button" disabled={queue.running || Boolean(busy)} onClick={() => { if (window.confirm('Start a separate broadcast? Check history first. This does not cancel the previous request and could send duplicate emails.')) { sessionStorage.removeItem('cleaner-broadcast-request'); setBroadcastRequestId(''); setBroadcastPreview(null); setBroadcastOfferPrices({}) } }} className="ml-3">Start a new broadcast</button></div> : null}
         {broadcastDelivery ? <p role="status" className="mb-3 text-sm">{broadcastDelivery.sentCount} sent; {broadcastDelivery.remainingCount ?? 0} queued; {broadcastDelivery.failedCount} unresolved or failed. {broadcastDelivery.deliveryMessage}</p> : null}
-        <fieldset disabled={Boolean(broadcastRequestId)}>
+        <fieldset className="min-w-0" disabled={Boolean(broadcastRequestId) || Boolean(busy)}>
         <div className="mt-5 rounded-xl border border-gray-200 bg-gray-50 p-4">
           <h3 className="font-semibold text-gray-900">1. Choose recipients</h3>
           <div className="mt-3 grid gap-4 sm:grid-cols-2">
@@ -489,6 +500,7 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
               <select value={broadcastState} disabled={data.actor.role === 'agent'} onChange={(event) => {
                 setBroadcastState(event.target.value)
                 setBroadcastProducts([])
+                setBroadcastOfferPrices({})
                 setBroadcastCleanerId('')
                 setBroadcastCleanerEmails('')
                 invalidateBroadcastPreview()
@@ -522,13 +534,16 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
           <div className="mt-3 grid gap-2 sm:grid-cols-2">
             {stateProducts.map((product) => <label key={product.id} className="flex items-start gap-2 rounded-lg border border-gray-200 p-3 text-sm">
               <input type="checkbox" checked={broadcastProducts.includes(product.id)} onChange={(event) => {
-                setBroadcastProducts(event.target.checked ? [...broadcastProducts, product.id] : broadcastProducts.filter((id) => id !== product.id))
+                const nextProducts = event.target.checked ? [...broadcastProducts, product.id] : broadcastProducts.filter((id) => id !== product.id)
+                setBroadcastProducts(nextProducts)
+                setBroadcastOfferPrices((current) => Object.fromEntries(Object.entries(current).filter(([id]) => !nextProducts.length || nextProducts.includes(id))))
                 invalidateBroadcastPreview()
               }} />
               <span><strong>{product.productCode}</strong> · {product.suburb}<span className="block text-xs text-gray-500">{product.heading}</span></span>
             </label>)}
             {stateProducts.length === 0 ? <p className="text-sm text-gray-500">No available products in this state.</p> : null}
           </div>
+          <BroadcastSpecialPrices products={broadcastOfferProducts} drafts={broadcastOfferPrices} onChange={(prices) => { setBroadcastOfferPrices(prices); invalidateBroadcastPreview() }} />
         </div>
 
         <div className="mt-4 rounded-xl border border-gray-200 p-4">
@@ -597,9 +612,9 @@ export default function ContractProductsWorkspace({ portal = 'admin', initialPro
 
         <div className="mt-4 rounded-xl border border-gray-200 p-4">
           <h3 className="font-semibold text-gray-900">4. Preview before sending</h3>
-          <p className="mt-1 text-xs text-gray-500">This builds the personalised subject and complete email using the same server-side template used for the real send. Changing a recipient, product, sender, subject, or message removes the preview and disables Send until you preview again.</p>
+          <p className="mt-1 text-xs text-gray-500">This builds the personalised subject and complete email using the same server-side template used for the real send. Changing a recipient, product, sender, subject, or message removes the preview and disables Send until you preview again. Special price changes also require a fresh preview.</p>
           <div className="mt-3 flex flex-wrap gap-3">
-            <button type="button" onClick={() => void previewBroadcast()} disabled={Boolean(busy) || stateProducts.length === 0 || broadcastSenderMissing.length > 0 || (broadcastRecipientMode === 'single' && !broadcastCleanerId) || (broadcastRecipientMode === 'multiple' && !broadcastCleanerEmails.trim())} className="rounded-lg bg-gray-900 px-5 py-3 font-semibold text-white disabled:opacity-60">{busy === 'broadcast.preview' ? 'Building preview...' : 'Preview email & confirm recipients'}</button>
+            <button type="button" onClick={() => void previewBroadcast()} disabled={Boolean(busy) || hasOfferErrors || stateProducts.length === 0 || broadcastSenderMissing.length > 0 || (broadcastRecipientMode === 'single' && !broadcastCleanerId) || (broadcastRecipientMode === 'multiple' && !broadcastCleanerEmails.trim())} className="rounded-lg bg-gray-900 px-5 py-3 font-semibold text-white disabled:opacity-60">{busy === 'broadcast.preview' ? 'Building preview...' : 'Preview email & confirm recipients'}</button>
           </div>
           {broadcastPreview ? <div className="mt-4 space-y-4">
             <div className="rounded-xl border border-teal-100 bg-teal-50 p-4 text-sm">

@@ -6,6 +6,7 @@ import ts from 'typescript'
 import * as crypto from 'node:crypto'
 const rich=await import('../src/lib/richEmailServer.ts')
 const fields=await import('../src/lib/contractProductBroadcastTemplateTokens.ts')
+const offers=await import('../src/lib/contractProductBroadcastOffers.ts')
 const source=ts.transpileModule(readFileSync(new URL('../src/lib/contractProductBroadcasts.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
 const actor={id:'11111111-1111-4111-8111-111111111111',role:'owner',active:true,displayName:'Test Owner',email:'owner@example.test',jobTitle:'Owner',phone:'0400000000',productState:null}
 const key='22222222-2222-4222-8222-222222222222'
@@ -40,6 +41,7 @@ function fixture(options={}) {
   '@/lib/contractProductPolicy':{normalizeContractProductState:s=>s},
   '@/lib/clientCrmPolicy':{hasCompleteCrmSignature:()=>true},
   '@/lib/richEmailServer':rich,'@/lib/contractProductBroadcastTemplateTokens':fields,
+  '@/lib/contractProductBroadcastOffers':offers,
   '@/lib/siteUrl':{getSiteUrl:()=> 'https://example.test'},
   '@/lib/staffAccounts':{getStaffAccountProfileById:async()=>actor},
   '@/lib/premisesCatalog':{premisesLabel:()=> 'Office'},

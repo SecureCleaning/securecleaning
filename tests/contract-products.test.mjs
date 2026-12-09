@@ -420,7 +420,7 @@ test('broadcasts are state-scoped, suppressed, idempotent, individually addresse
   assert.match(broadcasts, /rpc\('claim_cleaner_broadcast_recipient'/)
   assert.match(broadcasts, /rpc\('claim_cleaner_broadcast_campaign'/)
   assert.match(broadcasts, /\.eq\('runner_token', runnerToken\)/)
-  assert.match(broadcasts, /existingCampaign[\s\S]+cleaner_broadcast_campaign_products/)
+  assert.match(broadcasts, /existingCampaign[\s\S]+getSavedBroadcastProducts\(campaignId\)/)
   assert.match(migration, /CREATE OR REPLACE FUNCTION unsubscribe_cleaner_broadcast/)
   assert.match(migration, /CREATE OR REPLACE FUNCTION claim_cleaner_broadcast_recipient/)
   assert.match(migration, /CREATE OR REPLACE FUNCTION claim_cleaner_broadcast_campaign/)
