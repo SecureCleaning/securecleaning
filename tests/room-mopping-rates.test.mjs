@@ -8,6 +8,8 @@ const { DEFAULT_QUOTE_PRICING_CONFIG } = await import('../src/lib/pricing.ts')
 const { createRoomItem, selectWorkflowRoomMoppingRate, createDefaultFirmQuoteDraft, parseFirmQuoteDraft, buildFirmQuotePreview, getRoomMoppingExtraTotal, getRoomMoppingContribution, getRoomPricingBreakdown } = await import('../src/lib/quoteWorkflow.ts')
 const { buildClientScopeReport } = await import('../src/lib/scopeOfWorks.ts')
 const { duplicateQuoteRoom } = await import('../src/lib/quoteRoomEditing.ts')
+const { quoteEntries } = await import('../src/lib/quoteSections.ts')
+const { validWorkflowInput, getWorkflowInputError } = await import('../src/lib/securityInput.ts')
 const heavy = 'global_task_123_heavy'
 const inputs = { businessName:'Fixture', contactName:'Test', email:'test@example.com', phone:'0400000000',city:'melbourne',suburb:'Test',postcode:'3000',premisesType:'office',floorArea:10,floors:1,frequency:'weekly',timePreference:'business_hours',addOns:{bathrooms:0,kitchens:0,windows:0} }
 function fixture() {
@@ -127,4 +129,27 @@ test('new quotes separate floor tasks while saved legacy drafts retain combined 
  assert.equal(converted.quoteTasks[0].cadence,'weekly')
  assert.equal(parsed.roomItems[0].quoteTasks[0].label,'Vacuum and Mop floors')
  assert.equal(converted.moppingRateCode,'mopping')
+})
+
+test('an open quote tab can save after the old room editor adds its display marker during a mopping rate change', () => {
+ const f = fixture()
+ const workingRoom = { ...f.room, description: 'Keep the room notes', moppingRateCode: 'mopping' }
+ const sectionTitles = [{ id: 'section-test', label: 'Ground floor', beforeRoomId: workingRoom.id }]
+ const displayedRoom = quoteEntries([workingRoom], sectionTitles).find(entry => entry.kind === 'room')
+ const previouslySubmittedRoom = selectWorkflowRoomMoppingRate(displayedRoom, f.config, heavy)
+ assert.equal(previouslySubmittedRoom.kind, 'room')
+ const draft = { ...f.draft, roomItems: [previouslySubmittedRoom], sectionTitles }
+ const request = JSON.parse(JSON.stringify({ firmQuoteDraft: draft }))
+
+ assert.equal(getWorkflowInputError(request), null)
+ assert.equal(validWorkflowInput(request), true)
+ const saved = parseFirmQuoteDraft(request.firmQuoteDraft, inputs, f.config)
+ assert.equal(Object.hasOwn(saved.roomItems[0], 'kind'), false)
+ assert.equal(saved.roomItems[0].moppingRateCode, heavy)
+ assert.equal(saved.roomItems[0].description, 'Keep the room notes')
+ assert.deepEqual(saved.sectionTitles, sectionTitles)
+ assert.deepEqual(buildFirmQuotePreview(saved, f.pricing, f.config), buildFirmQuotePreview(draft, f.pricing, f.config))
+
+ assert.equal(validWorkflowInput({ firmQuoteDraft: { roomItems: [{ ...previouslySubmittedRoom, kind: 'section' }] } }), false)
+ assert.equal(validWorkflowInput({ firmQuoteDraft: { roomItems: [{ ...previouslySubmittedRoom, unsupportedProperty: true }] } }), false)
 })

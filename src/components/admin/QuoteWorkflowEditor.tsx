@@ -1539,8 +1539,9 @@ export default function QuoteWorkflowEditor({
                             value={selectedMoppingCode}
                             onChange={(event) => {
                               const code = event.target.value
-                              if (!code) return
-                              const converted = selectWorkflowRoomMoppingRate(room, roomTypeConfig, code)
+                              const draftRoom = firmQuoteDraft.roomItems.find(item => item.id === room.id)
+                              if (!code || !draftRoom) return
+                              const converted = selectWorkflowRoomMoppingRate(draftRoom, roomTypeConfig, code)
                               if (!selectedMoppingCode) {
                                 const nextDraft = { ...firmQuoteDraft, roomItems: firmQuoteDraft.roomItems.map(item => item.id === room.id ? converted : item) }
                                 const nextPreview = buildFirmQuotePreview(nextDraft, pricingConfig, roomTypeConfig)
