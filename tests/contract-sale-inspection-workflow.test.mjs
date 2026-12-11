@@ -134,6 +134,13 @@ test('printable site checklist is a condensed one-page A4 sheet with an optional
   assert.match(scopeText, /SCOPE OF WORKS: ATTACHED/)
   assert.match(scopeText, /SCOPE OF WORKS/)
   assert.match(scopeText, /Main office/)
+
+  const headingScope = {
+    ...scope, rooms: [...scope.rooms, { ...scope.rooms[0], label: 'Staff kitchen' }],
+    sectionTitles: [{ label: 'Office areas', beforeRoomIndex: 0 }, { label: 'Staff areas', beforeRoomIndex: 1 }],
+  }
+  const attached = buildContractSaleChecklistPdf({ saleCode: 'PS-2026-01002', productCode: 'C001008', checklist, includeScope: true, scope: headingScope }).toString('latin1')
+  assert.match(attached, /NEW SITE CHECKLIST[^]*Office areas[^]*1\. Main office[^]*Staff areas[^]*2\. Staff kitchen/)
 })
 
 test('checklist printing keeps the scope opt-in and server-derived', () => {

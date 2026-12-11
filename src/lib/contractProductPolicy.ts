@@ -1,4 +1,5 @@
 import type { FirmQuoteDisplayPrice, FirmQuoteDraft } from '@/lib/quoteWorkflow'
+import { quoteEntries } from '@/lib/quoteSections'
 import { getRoomTypeConfigById } from '@/lib/roomTypeConfig'
 import type { QuoteRoomTypeConfig, RoomScopeTaskSchedule } from '@/lib/roomTypeConfig'
 import { getCombinedRoomScopeTasks } from '@/lib/scopeOfWorks'
@@ -33,6 +34,7 @@ export type CleanerScopeSnapshotV1 = {
     tasks: CleanerScopeTask[]
     selectedOptions?: string[]
   }>
+  sectionTitles?: Array<{ label: string; beforeRoomIndex: number }>
   selectedOptions: string[]
 }
 
@@ -142,6 +144,16 @@ export function buildCleanerScopeSnapshot(document: ContractProductQuoteSnapshot
   if (!state || !suburb) throw new Error('The saved quote needs a supported city and suburb before a product can be created.')
 
   const premisesLabel = PREMISES_LABELS[document.inputs.premisesType] ?? 'commercial'
+  const { roomItems, sectionTitles: quoteSectionTitles } = document.firmQuoteDraft
+  const sectionTitles: NonNullable<CleanerScopeSnapshotV1['sectionTitles']> = []
+  if (Array.isArray(quoteSectionTitles)) {
+    let beforeRoomIndex = 0
+    const titles = quoteSectionTitles.filter((title) => typeof title?.label === 'string' && title.label.trim())
+    for (const entry of quoteEntries(roomItems, titles)) {
+      if (entry.kind === 'room') beforeRoomIndex += 1
+      else sectionTitles.push({ label: entry.label.trim().slice(0, 200), beforeRoomIndex })
+    }
+  }
   return {
     formatVersion: 1,
     state,
@@ -153,7 +165,7 @@ export function buildCleanerScopeSnapshot(document: ContractProductQuoteSnapshot
     timePreference: document.inputs.timePreference,
     estimatedHours: Math.max(0, Number(document.result.estimatedHours) || 0),
     summary: `Recurring cleaning for a ${premisesLabel} site in ${suburb}, ${state}.`,
-    rooms: document.firmQuoteDraft.roomItems.map((room) => {
+    rooms: roomItems.map((room) => {
       const config = getRoomTypeConfigById(document.roomTypeConfig, room.type)
       const savedLabel = room.label?.trim().slice(0, 160)
       const description = room.description?.trim().slice(0, 1000)
@@ -170,6 +182,7 @@ export function buildCleanerScopeSnapshot(document: ContractProductQuoteSnapshot
         selectedOptions: [],
       }
     }),
+    ...(sectionTitles.length > 0 ? { sectionTitles } : {}),
     selectedOptions: selectedOptions(document),
   }
 }

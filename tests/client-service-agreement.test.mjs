@@ -10,7 +10,7 @@ const {
   buildClientServiceAgreementContent,
   parseClientServiceAgreementDetails,
 } = await import('../src/lib/clientServiceAgreementPolicy.ts')
-const { buildContractSaleAgreementPdf } = await import('../src/lib/contractSaleAgreementDocument.ts')
+const { buildContractSaleAgreementPdf, parseContractSaleAgreement } = await import('../src/lib/contractSaleAgreementDocument.ts')
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const source = (path) => readFileSync(`${projectRoot}/${path}`, 'utf8')
@@ -119,6 +119,21 @@ test('client service agreement renders as a branded multi-page PDF', () => {
   assert.match(pdf, /^%PDF-1\.4/)
   for (const value of ['Client service agreement', 'AGREEMENT DETAILS', 'SERVICE PROVIDER', 'APPENDIX A - SCOPE OF WORKS', 'Agreement PS-2026-01001 v1']) assert.match(pdf, new RegExp(value))
   assert.match(pdf, /\/Count [2-9]/)
+})
+
+test('client service agreement renders ordered appendix headings with the next numbered room', () => {
+  const headingScope = {
+    ...scope, rooms: [{ ...scope.rooms[0], tasks: Array.from({ length: 30 }, (_, index) => `Task ${index + 1}`) }, { ...scope.rooms[0], label: 'Team kitchen' }],
+    sectionTitles: [{ label: 'Client areas', beforeRoomIndex: 0 }, { label: 'Staff areas', beforeRoomIndex: 1 }],
+  }
+  const content = buildClientServiceAgreementContent(parseClientServiceAgreementDetails(details), headingScope)
+  const sections = parseContractSaleAgreement(content).filter(line => line.kind === 'scopeSection')
+  assert.deepEqual(sections.map(line => line.text), ['Client areas', 'Staff areas'])
+  const pdf = buildContractSaleAgreementPdf({ content, saleCode: 'PS-TEST', productCode: 'C-TEST', cleanerBusiness: details.serviceProviderLegalName, preparedBy: 'Agent', preparedOn: '2026-10-21' }).toString('latin1')
+  const pages = [...pdf.matchAll(/\nstream\n([\s\S]*?)\nendstream/g)].map(match => match[1])
+  assert.ok(pages.some(page => /Client areas[^]*1\. TREATMENT ROOM/.test(page)))
+  assert.ok(pages.some(page => /Staff areas[^]*2\. TEAM KITCHEN/.test(page)))
+  assert.doesNotMatch(pdf, /Section: Client areas|Section: Staff areas/)
 })
 
 test('workflow persists immutable private versions and requires a signed client agreement at handover when selected', () => {

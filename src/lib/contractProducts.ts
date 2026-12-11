@@ -1,4 +1,4 @@
-import { containsSourceIdentity } from '@/lib/contractProductScopePrivacy'
+import { cleanerScopeUserText, containsSourceIdentity } from '@/lib/contractProductScopePrivacy'
 import { sanitizeProductDescription, productDescriptionText } from '@/lib/productDescription'
 import 'server-only'
 
@@ -104,17 +104,6 @@ function parseMoneyToCents(value: unknown) {
   const numeric = Number(value)
   if (!Number.isFinite(numeric) || numeric <= 0 || numeric > 10_000_000) return null
   return Math.round(numeric * 100)
-}
-
-function cleanerScopeUserText(value: unknown) {
-  if (!value || typeof value !== 'object') return ''
-  const scope = value as Partial<CleanerScopeSnapshotV1>
-  const roomText = Array.isArray(scope.rooms)
-    ? scope.rooms.flatMap((room) => [room.label, room.description, ...(room.tasks ?? []).map((task) => typeof task === 'string' ? task : task.label), ...(room.selectedOptions ?? [])])
-    : []
-  return [scope.summary, ...roomText, ...(Array.isArray(scope.selectedOptions) ? scope.selectedOptions : [])]
-    .filter((item): item is string => typeof item === 'string')
-    .join(' ')
 }
 
 async function assertCleanerListingExcludesSourcePii(product: ProductRow) {

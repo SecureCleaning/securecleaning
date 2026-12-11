@@ -1,4 +1,5 @@
 import type { CleanerScopeSnapshotV1, CleanerScopeTask } from '@/lib/contractProductPolicy'
+import { cleanerScopeEntries } from '@/lib/cleanerScopeSections'
 
 export type ContractSaleChecklistData = {
   inspectionDate: string
@@ -180,7 +181,43 @@ function checklistPageContent(input: { saleCode: string; productCode: string; ch
   return c.output()
 }
 
-type ScopeLine = { text: string; bold?: boolean; indent?: number; colour?: string }
+type ScopeLine = { text: string; bold?: boolean; indent?: number; colour?: string; section?: boolean; keepWithNext?: boolean }
+
+function wrapScopeText(value: string, maxWidth = 510) {
+  const lines: string[] = []
+  const width = (text: string) => [...text].reduce((sum, char) => sum + (char === 'W' || char === '@' ? 10 : /[Mm]/.test(char) ? 9 : /[A-Zw]/.test(char) ? 8 : 6), 0)
+  let current = ''
+  // Split long words as well as lines; never truncate saved scope text.
+  for (const word of ascii(value).split(' ')) {
+    if (current && width(`${current} ${word}`) > maxWidth) { lines.push(current); current = '' }
+    for (const char of word) {
+      if (width(current + char) > maxWidth) { lines.push(current); current = '' }
+      current += char
+    }
+    current += ' '
+  }
+  if (current.trim()) lines.push(current.trim())
+  return lines
+}
+
+function scopeSectionLines(label: string): ScopeLine[] {
+  return wrapScopeText(label, 425).map(text => ({ text, bold: true, colour: GREEN, section: true, keepWithNext: true }))
+}
+
+function paginateScopeLines(lines: ScopeLine[], capacity: number) {
+  const pages: ScopeLine[][] = []
+  for (let start = 0; start < lines.length;) {
+    let end = Math.min(start + capacity, lines.length)
+    if (end < lines.length) {
+      let safeEnd = end
+      while (safeEnd > start && lines[safeEnd - 1].keepWithNext) safeEnd -= 1
+      if (safeEnd > start) end = safeEnd
+    }
+    pages.push(lines.slice(start, end))
+    start = end
+  }
+  return pages
+}
 
 function taskText(task: CleanerScopeTask) {
   if (typeof task === 'string') return task
@@ -197,16 +234,24 @@ function scopeBlocks(scope: CleanerScopeSnapshotV1) {
     scope.selectedOptions.length ? `Selected services: ${scope.selectedOptions.join(', ')}` : '',
   ].filter(Boolean).flatMap((value) => fitLines(value, 92, 4).map((text) => ({ text })))
   blocks.push([{ text: 'SITE SCOPE OVERVIEW', bold: true, colour: GREEN }, ...overview])
-  scope.rooms.forEach((room, roomIndex) => {
+  let headings: ScopeLine[] = []
+  for (const entry of cleanerScopeEntries(scope)) {
+    if (entry.kind === 'section') {
+      headings.push(...scopeSectionLines(entry.label))
+      continue
+    }
+    const { room, roomIndex } = entry
     const metrics = [`Qty ${room.quantity}`]
     if (room.size > 0) metrics.push(`${room.size} sqm each`)
     if (room.floor > 0) metrics.push(`Floor ${room.floor}`)
-    const block: ScopeLine[] = [{ text: `${roomIndex + 1}. ${room.label} - ${metrics.join(' | ')}`, bold: true, colour: GREEN }]
+    const block: ScopeLine[] = [...headings, { text: `${roomIndex + 1}. ${room.label} - ${metrics.join(' | ')}`, bold: true, colour: GREEN, keepWithNext: headings.length > 0 }]
     if (room.description) block.push(...fitLines(room.description, 88, 3).map((text) => ({ text, indent: 8 })))
     room.tasks.forEach((task) => block.push(...fitLines(`- ${taskText(task)}`, 86, 3).map((text) => ({ text, indent: 12 }))))
     ;(room.selectedOptions ?? []).forEach((option) => block.push(...fitLines(`- ${option}`, 86, 2).map((text) => ({ text, indent: 12 }))))
     blocks.push(block)
-  })
+    headings = []
+  }
+  if (headings.length) blocks.push(headings)
   return blocks
 }
 
@@ -222,10 +267,9 @@ function paginateScope(scope: CleanerScopeSnapshotV1) {
       page.push(...block)
       continue
     }
-    for (const line of block) {
-      if (page.length >= capacity) { pages.push(page); page = [] }
-      page.push(line)
-    }
+    const split = paginateScopeLines(block, capacity)
+    pages.push(...split.slice(0, -1))
+    page = split[split.length - 1]
   }
   if (page.length) pages.push(page)
   return pages
@@ -237,7 +281,7 @@ function scopePageContent(input: { saleCode: string; productCode: string; lines:
   let y = 754
   for (const line of input.lines) {
     if (!line.text) { y -= 6; continue }
-    c.text(line.text, 38 + (line.indent ?? 0), y, line.bold ? 8.5 : 7.7, Boolean(line.bold), line.colour ?? NAVY)
+    c.text(line.text, 38 + (line.indent ?? 0), y, line.section ? 10.5 : line.bold ? 8.5 : 7.7, Boolean(line.bold), line.colour ?? NAVY)
     y -= line.bold ? 13 : 11
   }
   c.line(32, 50, 563, 50)
@@ -285,33 +329,29 @@ export function buildContractSaleChecklistPdf(input: {
 // A standalone allowlisted scope: never include the handover checklist or client details.
 export function buildCleanerScopePdf(productCode: string, scope: CleanerScopeSnapshotV1) {
   const lines: ScopeLine[] = []
-  const add = (value: string, bold = false) => {
-    // Split long words as well as lines; never truncate saved scope text.
-    const width = (text: string) => [...text].reduce((sum, char) => sum + (char === 'W' || char === '@' ? 10 : /[Mm]/.test(char) ? 9 : /[A-Zw]/.test(char) ? 8 : 6), 0)
-    let current = ''
-    for (const word of ascii(value).split(' ')) {
-      if (current && width(`${current} ${word}`) > 510) { lines.push({ text: current, bold }); current = '' }
-      for (const char of word) {
-        if (width(current + char) > 510) { lines.push({ text: current, bold }); current = '' }
-        current += char
-      }
-      current += ' '
-    }
-    if (current.trim()) lines.push({ text: current.trim(), bold })
+  const add = (value: string, bold = false, keepWithNext = false) => {
+    lines.push(...wrapScopeText(value).map(text => ({ text, bold, keepWithNext })))
   }
   add(scope.summary)
   add(`${scope.frequency.replaceAll('_', ' ')} | ${scope.timePreference.replaceAll('_', ' ')} | ${scope.floorArea} sqm | Floors: ${scope.floors}`)
   for (const option of scope.selectedOptions ?? []) add(option)
-  for (const room of scope.rooms) {
-    lines.push({ text: '' })
-    add(room.label, true)
+  let belowHeading = false
+  for (const entry of cleanerScopeEntries(scope)) {
+    if (!belowHeading) lines.push({ text: '' })
+    if (entry.kind === 'section') {
+      lines.push(...scopeSectionLines(entry.label))
+      belowHeading = true
+      continue
+    }
+    const { room } = entry
+    add(room.label, true, belowHeading)
+    belowHeading = false
     add(`Quantity ${room.quantity} | ${room.size} sqm each | Floor ${room.floor}`)
     if (room.description) add(room.description)
     for (const task of room.tasks) add(`- ${typeof task === 'string' ? `${task} - Every clean` : taskText(task)}`)
     for (const option of room.selectedOptions ?? []) add(`- ${option}`)
   }
-  const pages: ScopeLine[][] = []
-  while (lines.length) pages.push(lines.splice(0, 48))
+  const pages = paginateScopeLines(lines, 48)
   return pdfFromPages(pages.map((page, index) => {
     const c = canvas()
     c.fill(0, 778, PAGE_WIDTH, 64, GREEN)
@@ -320,7 +360,7 @@ export function buildCleanerScopePdf(productCode: string, scope: CleanerScopeSna
     c.text(`Product ${productCode}`, 32, 789, 9, false, '1 1 1')
     let y = 750
     for (const line of page) {
-      c.text(line.text, 36, y, 10, Boolean(line.bold))
+      c.text(line.text, 36, y, line.section ? 12 : 10, Boolean(line.bold), line.colour ?? NAVY)
       y -= 14
     }
     c.text(`Page ${index + 1} of ${pages.length}`, 480, 32, 8, false, MUTED)

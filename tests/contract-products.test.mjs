@@ -17,6 +17,8 @@ const {
   getDefaultAnnualVisits,
   isPublishableCleanerScope,
 } = await import('../src/lib/contractProductPolicy.ts')
+const { cleanerScopeEntries } = await import('../src/lib/cleanerScopeSections.ts')
+const { cleanerScopeUserText, containsSourceIdentity } = await import('../src/lib/contractProductScopePrivacy.ts')
 const { DEFAULT_QUOTE_ROOM_TYPE_CONFIG } = await import('../src/lib/roomTypeConfig.ts')
 const {
   formatContractProductHours,
@@ -29,6 +31,18 @@ const {
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const source = (path) => readFileSync(`${projectRoot}/${path}`, 'utf8')
+
+test('cleaner scope privacy scan includes titles in the displayed order', () => {
+  const scope = {
+    summary: 'Cleaning scope',
+    sectionTitles: [{ label: 'Private Client', beforeRoomIndex: 0 }, { label: '10 Private Street', beforeRoomIndex: 1 }],
+    rooms: [{ label: 'Pty Ltd', tasks: ['Vacuum'] }],
+  }
+  const text = cleanerScopeUserText(scope)
+  assert.equal(text, 'Cleaning scope Private Client Pty Ltd Vacuum 10 Private Street')
+  assert.equal(containsSourceIdentity(text, ['Private Client Pty Ltd'], ''), true)
+  assert.equal(containsSourceIdentity(text, ['10 Private St'], ''), true)
+})
 
 function finalDocument() {
   return {
@@ -148,6 +162,65 @@ test('cleaner scope is a privacy-safe immutable projection of the reviewed final
   assert.equal(isPublishableCleanerScope({ ...scope, contactName: 'Pat Person' }), false)
 })
 
+test('product scope saves headings in quote order without changing the rooms or copying quote IDs', () => {
+  const document = finalDocument()
+  document.firmQuoteDraft.roomItems.push({
+    ...document.firmQuoteDraft.roomItems[0], id: 'room-2', label: 'Upper office', floor: 2,
+  })
+  const legacy = buildCleanerScopeSnapshot(document)
+  document.firmQuoteDraft.sectionTitles = [
+    { id: 'end', label: ' End of scope ', beforeRoomId: null },
+    { id: 'upper', label: 'Upper Floor', beforeRoomId: 'room-2' },
+    { id: 'ground', label: 'Ground Floor', beforeRoomId: 'room-1' },
+    { id: 'shared', label: 'Shared Areas', beforeRoomId: 'room-1' },
+    { id: 'empty', label: '   ', beforeRoomId: 'room-2' },
+    { id: 'orphaned', label: 'Additional Areas', beforeRoomId: 'removed-room' },
+  ]
+  const sourceBefore = JSON.stringify(document)
+  const scope = buildCleanerScopeSnapshot(document)
+  assert.deepEqual(scope, {
+    ...legacy,
+    sectionTitles: [
+      { label: 'Ground Floor', beforeRoomIndex: 0 },
+      { label: 'Shared Areas', beforeRoomIndex: 0 },
+      { label: 'Upper Floor', beforeRoomIndex: 1 },
+      { label: 'End of scope', beforeRoomIndex: 2 },
+      { label: 'Additional Areas', beforeRoomIndex: 2 },
+    ],
+  })
+  assert.equal(JSON.stringify(document), sourceBefore)
+  assert.equal(isPublishableCleanerScope(scope), true)
+  assert.deepEqual(cleanerScopeEntries(scope), [
+    { kind: 'section', label: 'Ground Floor' },
+    { kind: 'section', label: 'Shared Areas' },
+    { kind: 'room', room: scope.rooms[0], roomIndex: 0 },
+    { kind: 'section', label: 'Upper Floor' },
+    { kind: 'room', room: scope.rooms[1], roomIndex: 1 },
+    { kind: 'section', label: 'End of scope' },
+    { kind: 'section', label: 'Additional Areas' },
+  ])
+})
+
+test('older product scopes and malformed heading data still render the original room order', () => {
+  const legacy = buildCleanerScopeSnapshot(finalDocument())
+  assert.equal(Object.hasOwn(legacy, 'sectionTitles'), false)
+  const roomsOnly = [{ kind: 'room', room: legacy.rooms[0], roomIndex: 0 }]
+  assert.deepEqual(cleanerScopeEntries(legacy), roomsOnly)
+  assert.deepEqual(cleanerScopeEntries({ ...legacy, sectionTitles: { label: 'Not an array' } }), roomsOnly)
+  assert.deepEqual(cleanerScopeEntries({
+    ...legacy,
+    sectionTitles: [
+      null,
+      { label: '', beforeRoomIndex: 0 },
+      { label: 'Negative index', beforeRoomIndex: -1 },
+      { label: 'Out-of-range index', beforeRoomIndex: 2 },
+      { label: 'Fractional index', beforeRoomIndex: 0.5 },
+      { label: 'String index', beforeRoomIndex: '0' },
+      { label: 3, beforeRoomIndex: 0 },
+    ],
+  }), roomsOnly)
+})
+
 test('monthly winning quotes cap cleaner product tasks to the available visit schedule', () => {
   const document = finalDocument()
   document.inputs.frequency = 'monthly'
@@ -182,12 +255,14 @@ test('contract product scope refresh is authorized, source-bound, audited, and l
 test('cleaner product views render the exact room scope details and remain compatible with older snapshots', () => {
   const admin = source('src/components/admin/ContractProductsWorkspace.tsx')
   const cleaner = source('src/app/jobs/[code]/page.tsx')
-  for (const view of [admin, cleaner]) {
-    assert.match(view, /room\.description/)
-    assert.match(view, /room\.size > 0/)
-    assert.match(view, /room\.selectedOptions \?\? \[\]/)
-    assert.match(view, /Selected for this area/)
-  }
+  const rooms = source('src/components/products/CleanerScopeRoomGrid.tsx')
+  assert.match(admin, /<CleanerScopeRoomGrid scope=\{selected\.cleanerScopeSnapshot\} preview/)
+  assert.match(cleaner, /<CleanerScopeRoomGrid scope=\{job\.cleanerScopeSnapshot\}/)
+  assert.match(rooms, /cleanerScopeEntries\(scope\)/)
+  assert.match(rooms, /room\.description/)
+  assert.match(rooms, /room\.size > 0/)
+  assert.match(rooms, /room\.selectedOptions\?\.length/)
+  assert.match(rooms, /Selected for this area/)
   assert.match(admin, /Refresh from winning quote/)
   assert.match(admin, /product\.refresh-scope/)
   assert.match(admin, /expectedUpdatedAt: selected\.updatedAt/)

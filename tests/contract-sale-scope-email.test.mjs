@@ -52,6 +52,13 @@ test('scope-only PDF excludes record details and retains long saved text',()=>{
 test('preview is read-only, fixes cleaner recipient and contains exact attachment',async()=>{
  const h=harness();const p=await preview(h);assert.equal(p.to,'cleaner@example.com');assert.equal(h.sends.length,0);assert.equal(h.rows.size,0);assert.deepEqual(Buffer.from(p.attachment.content,'base64'),buildCleanerScopePdf('C001',scope))
 })
+test('the cleaner email attachment includes saved section headings used in the preview',async()=>{
+ const h=harness();h.state.scope.sectionTitles=[{label:'Ground level',beforeRoomIndex:0}]
+ const p=await preview(h);await send(h,p)
+ const attachment=h.sends[0].payload.attachments[0]
+ assert.deepEqual(attachment,p.attachment)
+ assert.match(Buffer.from(attachment.content,'base64').toString('latin1'),/Ground level[^]*\(Office\)/)
+})
 test('send archives and transmits preview bytes once with provider idempotency key',async()=>{
  const h=harness();const p=await preview(h);await send(h,p);await send(h,p)
  assert.equal(h.sends.length,1);assert.deepEqual(h.sends[0].payload.attachments,[p.attachment]);assert.deepEqual(h.rows.get(requestId).attachments,[p.attachment]);assert.equal(h.rows.get(requestId).status,'sent');assert.equal(h.sends[0].opts.idempotencyKey,`cleaner-scope-${requestId}`);assert.equal(h.auth(),3)

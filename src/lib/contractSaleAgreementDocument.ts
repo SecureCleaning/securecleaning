@@ -1,3 +1,5 @@
+import { CLIENT_SERVICE_AGREEMENT_SCOPE_SECTION_PREFIX, CLIENT_SERVICE_AGREEMENT_SCOPE_TITLE } from '@/lib/clientServiceAgreementPolicy'
+
 export type ContractSaleAgreementPdfInput = {
   content: string
   saleCode: string
@@ -9,7 +11,7 @@ export type ContractSaleAgreementPdfInput = {
   footerLabel?: string
 }
 
-type AgreementLine = { kind: 'title' | 'subtitle' | 'heading' | 'detail' | 'paragraph' | 'blank'; text: string }
+type AgreementLine = { kind: 'title' | 'subtitle' | 'heading' | 'scopeSection' | 'detail' | 'paragraph' | 'blank'; text: string }
 
 const PAGE_WIDTH = 595
 const PAGE_HEIGHT = 842
@@ -41,7 +43,14 @@ function lineKind(text: string, index: number): AgreementLine['kind'] {
 }
 
 export function parseContractSaleAgreement(content: string): AgreementLine[] {
-  return content.replace(/\r\n/g, '\n').split('\n').map((text, index) => ({ kind: lineKind(text, index), text: text.trim() }))
+  let inScope = false
+  return content.replace(/\r\n/g, '\n').split('\n').map((text, index) => {
+    if (text === CLIENT_SERVICE_AGREEMENT_SCOPE_TITLE) inScope = true
+    if (inScope && text.startsWith(CLIENT_SERVICE_AGREEMENT_SCOPE_SECTION_PREFIX)) {
+      return { kind: 'scopeSection', text: text.slice(CLIENT_SERVICE_AGREEMENT_SCOPE_SECTION_PREFIX.length).trim() }
+    }
+    return { kind: lineKind(text, index), text: text.trim() }
+  })
 }
 
 export function renderContractSaleAgreementEmailHtml(input: ContractSaleAgreementPdfInput) {
@@ -62,8 +71,13 @@ export function renderContractSaleAgreementEmailHtml(input: ContractSaleAgreemen
   </div>`
 }
 
-function wrap(value: string, maxChars: number) {
-  const words = ascii(value).split(' ').filter(Boolean)
+function wrap(value: string, maxChars: number, splitLongWords = false) {
+  const words = ascii(value).split(' ').filter(Boolean).flatMap(word => {
+    if (!splitLongWords || word.length <= maxChars) return [word]
+    const parts: string[] = []
+    for (let i = 0; i < word.length; i += maxChars) parts.push(word.slice(i, i + maxChars))
+    return parts
+  })
   const lines: string[] = []
   let current = ''
   for (const word of words) {
@@ -110,12 +124,25 @@ export function buildContractSaleAgreementPdf(input: ContractSaleAgreementPdfInp
   for (const [index, line] of lines.entries()) {
     if (line.kind === 'title' || line.kind === 'subtitle') continue
     if (line.kind === 'blank') { y -= 7; continue }
-    if (line.kind === 'heading') {
-      const wrapped = wrap(line.text, 72)
-      ensure(wrapped.length * 15 + 18)
+    if (line.kind === 'heading' || line.kind === 'scopeSection') {
+      const isScopeSection = line.kind === 'scopeSection'
+      const wrapped = isScopeSection ? wrap(line.text, 47, true) : wrap(line.text, 72)
+      const height = wrapped.length * 15 + 18
+      let groupHeight = height
+      if (isScopeSection) {
+        let next = index + 1
+        while (lines[next]?.kind === 'scopeSection') {
+          groupHeight += wrap(lines[next].text, 47, true).length * 15 + 18
+          next += 1
+        }
+        if (/^\d+\.\s/.test(lines[next]?.text ?? '')) groupHeight += wrap(lines[next].text, 72).length * 15 + 38
+      }
+      ensure(groupHeight <= 742 - 78 ? groupHeight : height)
       y -= 4
-      pages[pageIndex].push(`${LIGHT} rg 38 ${y - wrapped.length * 15 + 4} 519 ${wrapped.length * 15 + 8} re f`)
-      wrapped.forEach((value, lineIndex) => text(value, 46, y - lineIndex * 15, index === lines.length - 1 ? 9 : 11, true, index === lines.length - 1 ? MUTED : GREEN))
+      const isLastHeading = !isScopeSection && index === lines.length - 1
+      const colour = isScopeSection ? '1 1 1' : isLastHeading ? MUTED : GREEN
+      pages[pageIndex].push(`${isScopeSection ? GREEN : LIGHT} rg 38 ${y - wrapped.length * 15 + 4} 519 ${wrapped.length * 15 + 8} re f`)
+      wrapped.forEach((value, lineIndex) => text(value, 46, y - lineIndex * 15, isLastHeading ? 9 : 11, true, colour))
       y -= wrapped.length * 15 + 11
       continue
     }

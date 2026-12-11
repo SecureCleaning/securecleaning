@@ -1,4 +1,5 @@
 import type { CleanerScopeSnapshotV1, CleanerScopeTask } from '@/lib/contractProductPolicy'
+import { cleanerScopeEntries } from '@/lib/cleanerScopeSections'
 
 export type ClientServiceAgreementRequirement = {
   notApplicable: boolean
@@ -44,6 +45,8 @@ export const CLIENT_SERVICE_AGREEMENT_TEMPLATE_VERSION = 1
 export const CLIENT_SERVICE_AGREEMENT_TERM_MONTHS = 12
 export const CLIENT_SERVICE_AGREEMENT_NOTICE_DAYS = 30
 export const CLIENT_SERVICE_AGREEMENT_PUBLIC_LIABILITY = '$10,000,000'
+export const CLIENT_SERVICE_AGREEMENT_SCOPE_TITLE = 'APPENDIX A - SCOPE OF WORKS'
+export const CLIENT_SERVICE_AGREEMENT_SCOPE_SECTION_PREFIX = 'Section: '
 
 function text(value: unknown, max: number) {
   return typeof value === 'string' ? value.trim().slice(0, max) : ''
@@ -127,7 +130,7 @@ function taskText(task: CleanerScopeTask) {
 
 function scopeLines(scope: CleanerScopeSnapshotV1) {
   const lines = [
-    'APPENDIX A - SCOPE OF WORKS',
+    CLIENT_SERVICE_AGREEMENT_SCOPE_TITLE,
     `Summary: ${scope.summary}`,
     `Premises type: ${scope.premisesType}`,
     `Floor area: ${scope.floorArea} sqm across ${scope.floors} floor(s)`,
@@ -136,14 +139,19 @@ function scopeLines(scope: CleanerScopeSnapshotV1) {
     `Estimated duration: ${scope.estimatedHours || 0} hours per visit`,
     '',
   ]
-  scope.rooms.forEach((room, index) => {
-    lines.push(`${index + 1}. ${room.label.toUpperCase()}`)
+  for (const entry of cleanerScopeEntries(scope)) {
+    if (entry.kind === 'section') {
+      lines.push(`${CLIENT_SERVICE_AGREEMENT_SCOPE_SECTION_PREFIX}${entry.label.replace(/\s+/g, ' ')}`)
+      continue
+    }
+    const { room, roomIndex } = entry
+    lines.push(`${roomIndex + 1}. ${room.label.toUpperCase()}`)
     lines.push(`Quantity / size / floor: ${room.quantity} / ${room.size} sqm / Floor ${room.floor}`)
     if (room.description) lines.push(`Description: ${room.description}`)
     room.tasks.map(taskText).filter(Boolean).forEach((task) => lines.push(`- ${task}`))
     ;(room.selectedOptions ?? []).forEach((option) => lines.push(`- ${option}`))
     lines.push('')
-  })
+  }
   if (scope.selectedOptions.length) {
     lines.push('SITE-WIDE SELECTED ITEMS')
     scope.selectedOptions.forEach((option) => lines.push(`- ${option}`))

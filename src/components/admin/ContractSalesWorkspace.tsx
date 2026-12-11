@@ -24,6 +24,7 @@ import AdminPageHeader from '@/components/admin/AdminPageHeader'
 import type { ContractProduct } from '@/lib/contractProducts'
 import type { ContractSale, ContractSaleCleanerOption, ContractSaleCleanerProfileTemplate, ContractSaleInspectionTemplate, ContractSaleInvoiceTemplate } from '@/lib/contractSales'
 import type { ClientServiceAgreementDetails, ClientServiceAgreementRequirement } from '@/lib/clientServiceAgreementPolicy'
+import { parseContractSaleAgreement } from '@/lib/contractSaleAgreementDocument'
 
 type Data = {
   products: ContractProduct[]
@@ -95,13 +96,13 @@ function statusTone(status: string) {
 }
 
 function AgreementPreview({ content }: { content: string }) {
-  const lines = content.replace(/\r\n/g, '\n').split('\n')
+  const lines = parseContractSaleAgreement(content)
   return <article className="mt-4 max-h-[42rem] overflow-auto rounded-xl border border-gray-200 bg-white p-5 text-sm leading-relaxed shadow-inner">
-    {lines.map((raw, index) => {
-      const line = raw.trim()
+    {lines.map(({ kind, text: line }, index) => {
       if (!line) return <div key={index} className="h-2" />
       if (index === 0) return <h3 key={index} className="text-xl font-bold uppercase tracking-tight text-gray-900">{line}</h3>
       if (index === 1 && /DRAFT FOR REVIEW/i.test(line)) return <p key={index} className="mt-2 inline-flex rounded-full bg-amber-100 px-3 py-1 text-xs font-bold uppercase text-amber-900">{line}</p>
+      if (kind === 'scopeSection') return <h4 key={index} className="mt-5 break-words rounded bg-teal-800 px-3 py-2 font-bold text-white">{line}</h4>
       if (/^(PARTIES|BACKGROUND|AGREEMENT DETAILS|SCHEDULE \d+|APPENDIX [A-Z]|SITE-SPECIFIC|EXECUTION|\d+\. [A-Z][A-Z ,/&-]+|PURCHASER|SERVICE PROVIDER|CLIENT|SECURE CLEANING|IMPORTANT:)/.test(line)) {
         return <h4 key={index} className="mt-5 border-l-4 border-teal-600 bg-teal-50 px-3 py-2 font-bold text-teal-900">{line}</h4>
       }
