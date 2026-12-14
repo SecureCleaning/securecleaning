@@ -55,6 +55,7 @@ import {
 
 type Row = Record<string, unknown>
 export type InspectionRecipientMode = 'both' | 'cleaner_only'
+export type InspectionRequirements = { depositConfirmed: boolean; agreementSigned: boolean }
 
 export type ContractSaleInvoice = {
   id: string
@@ -1411,12 +1412,29 @@ export async function sendContractSaleInspectionAvailabilityRequest(actor: Contr
 }
 
 export async function previewContractSaleInspectionConfirmations(actor: ContractProductActor, input: Record<string, unknown>) {
-  return inspectionConfirmations(actor, input, await inspectionEmailContext(actor, input))
+  const resolved = await inspectionEmailContext(actor, input)
+  const override = wantsInspectionOverride(actor, input, resolved.sale)
+    ? await loadInspectionRequirements(resolved.sale.id)
+    : null
+  return inspectionConfirmations(actor, input, resolved, override)
+}
+
+function wantsInspectionOverride(actor: ContractProductActor, input: Record<string, unknown>, sale: Row) {
+  if (input.adminOverride === undefined || input.adminOverride === false) return false
+  if (input.adminOverride !== true) throw new ContractProductError('Select the admin override checkbox and preview again.')
+  if (actor.role !== 'owner') throw new ContractProductError('Only the owner can override inspection requirements.', 403)
+  if (input.recipientMode !== 'cleaner_only') throw new ContractProductError('The admin override is only available for cleaner-only invitations.', 409)
+  if (sale.handover_at || sale.status === 'completed') throw new ContractProductError('This sale has already been handed over or completed.', 409)
+  return true
 }
 
 function inspectionConfirmations(
   actor: ContractProductActor, input: Record<string, unknown>, resolved: Awaited<ReturnType<typeof inspectionEmailContext>>,
+  override: InspectionRequirements | null,
 ) {
+  if (override?.depositConfirmed && override.agreementSigned) {
+    throw new ContractProductError('Both requirements are now met. Refresh and preview without the override.', 409)
+  }
   // A legacy panel omits the mode and supplies a fingerprint for both messages.
   const recipientMode = input.recipientMode === undefined ? 'both' : input.recipientMode
   if (recipientMode !== 'both' && recipientMode !== 'cleaner_only') throw new ContractProductError('Select who should receive the induction invitation.')
@@ -1432,8 +1450,8 @@ function inspectionConfirmations(
   }
   const fingerprint = inspectionEmailFingerprint(client
     ? { client: client.fingerprint, cleaner: cleaner.fingerprint }
-    : { recipientMode, cleaner: cleaner.fingerprint, staffEmail })
-  return { recipientMode, client, cleaner, fingerprint }
+    : { recipientMode, cleaner: cleaner.fingerprint, staffEmail, ...(override ? { override } : {}) })
+  return { recipientMode, client, cleaner, fingerprint, override }
 }
 
 export async function saveContractSaleChecklist(actor: ContractProductActor, input: Record<string, unknown>) {
@@ -1477,16 +1495,14 @@ function inspectionIcs(input: { uid: string; startsAt: Date; durationMinutes: nu
   return serializeIcs(['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Secure Cleaning//Contract Sale Inspection//EN', 'CALSCALE:GREGORIAN', 'METHOD:REQUEST', 'BEGIN:VEVENT', `UID:${escapeIcsText(input.uid)}@securecleaning.com.au`, `DTSTAMP:${stamp(new Date())}`, `DTSTART:${stamp(input.startsAt)}`, `DTEND:${stamp(end)}`, 'SUMMARY:Secure Cleaning site inspection', `DESCRIPTION:${escapeIcsText(input.description)}`, `LOCATION:${escapeIcsText(input.location)}`, 'STATUS:CONFIRMED', 'END:VEVENT', 'END:VCALENDAR'])
 }
 
-export async function scheduleContractSaleInspection(actor: ContractProductActor, input: Record<string, unknown>) {
-  const resolved = await inspectionEmailContext(actor, input)
-  const { sale, context } = resolved
+async function loadInspectionRequirements(saleId: unknown): Promise<InspectionRequirements> {
   const db = getAdminSupabase()
-  const [{ data: invoiceRows, error: depositError }, { data: existingInspection, error: inspectionReadError }] = await Promise.all([
-    db.from('contract_sale_invoices').select('id, invoice_type, status, total_inc_gst_cents, deposit_required_inc_gst_cents').eq('sale_id', sale.id).in('invoice_type', ['sale', 'deposit']).neq('status', 'void'),
-    db.from('contract_sale_inspections').select('status, starts_at, provider_message_ids').eq('sale_id', sale.id).maybeSingle(),
+  const [{ data: invoiceRows, error: depositError }, { data: currentAgreement, error: agreementError }] = await Promise.all([
+    db.from('contract_sale_invoices').select('id, invoice_type, status, total_inc_gst_cents, deposit_required_inc_gst_cents').eq('sale_id', saleId).in('invoice_type', ['sale', 'deposit']).neq('status', 'void'),
+    db.from('contract_sale_agreements').select('status').eq('sale_id', saleId).order('version', { ascending: false }).limit(1).maybeSingle(),
   ])
   if (depositError) throw depositError
-  if (inspectionReadError) throw inspectionReadError
+  if (agreementError) throw agreementError
   const invoice = invoiceRows?.find((item) => item.invoice_type === 'sale') ?? invoiceRows?.find((item) => item.invoice_type === 'deposit')
   const { data: depositAllocations, error: depositAllocationError } = invoice
     ? await db.from('contract_sale_payment_allocations').select('amount_cents').eq('invoice_id', invoice.id)
@@ -1494,11 +1510,21 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
   if (depositAllocationError) throw depositAllocationError
   const confirmedCents = (depositAllocations ?? []).reduce((sum, item) => sum + Number(item.amount_cents), 0)
   const depositRequired = invoice?.invoice_type === 'sale' ? Number(invoice.deposit_required_inc_gst_cents) : Number(invoice?.total_inc_gst_cents ?? CONTRACT_SALE_DEPOSIT_INC_GST_CENTS)
-  if (!invoice || confirmedCents < depositRequired) throw new ContractProductError('The $500 deposit must be confirmed before booking the inspection.', 409)
-  const { data: signedAgreement, error: agreementError } = await db.from('contract_sale_agreements')
-    .select('id').eq('sale_id', sale.id).eq('status', 'signed').limit(1).maybeSingle()
-  if (agreementError) throw agreementError
-  if (!signedAgreement) throw new ContractProductError('Upload the signed agreement before booking the inspection.', 409)
+  return { depositConfirmed: Boolean(invoice && confirmedCents >= depositRequired), agreementSigned: currentAgreement?.status === 'signed' }
+}
+
+export async function scheduleContractSaleInspection(actor: ContractProductActor, input: Record<string, unknown>) {
+  const resolved = await inspectionEmailContext(actor, input)
+  const { sale, context } = resolved
+  const db = getAdminSupabase()
+  const useOverride = wantsInspectionOverride(actor, input, sale)
+  const [requirements, { data: existingInspection, error: inspectionReadError }] = await Promise.all([
+    loadInspectionRequirements(sale.id),
+    db.from('contract_sale_inspections').select('status, starts_at, provider_message_ids').eq('sale_id', sale.id).maybeSingle(),
+  ])
+  if (inspectionReadError) throw inspectionReadError
+  if (!useOverride && !requirements.depositConfirmed) throw new ContractProductError('The $500 deposit must be confirmed before booking the inspection.', 409)
+  if (!useOverride && !requirements.agreementSigned) throw new ContractProductError('Upload the signed agreement before booking the inspection.', 409)
   if (existingInspection?.status === 'completed') throw new ContractProductError('A completed inspection cannot be rescheduled.', 409)
   const date = assertDate(input.date)
   const time = clean(input.time, 10)
@@ -1513,8 +1539,8 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
   if (Number.isNaN(startsAt.getTime())) throw new ContractProductError('Enter a valid inspection date and time.')
   const location = clean(input.location, 500) || [context.site?.address, context.site?.suburb, context.site?.postcode].filter(Boolean).join(', ')
   if (!location) throw new ContractProductError('Enter the inspection location.')
-  const confirmationPreview = inspectionConfirmations(actor, input, resolved)
-  if (input.previewFingerprint !== confirmationPreview.fingerprint) throw new ContractProductError('The recipients, appointment or wording changed. Preview the invitation again.', 409)
+  const confirmationPreview = inspectionConfirmations(actor, input, resolved, useOverride ? requirements : null)
+  if (input.previewFingerprint !== confirmationPreview.fingerprint) throw new ContractProductError('The booking, requirements or message changed. Preview the invitation again.', 409)
   const { client, cleaner, recipientMode } = confirmationPreview
   const clientRequestId = clean(input.clientRequestId, 100)
   const cleanerRequestId = clean(input.cleanerRequestId, 100)
@@ -1538,7 +1564,14 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
     cleaner_subject_snapshot: cleaner.subject, cleaner_body_text_snapshot: cleaner.bodyText,
     cleaner_body_html_snapshot: cleaner.bodyHtml, cleaner_body_document_snapshot: cleaner.bodyDocument,
   }
+  if (useOverride) {
+    // Log the authorisation before reserving the time, including when calendar or delivery later fails.
+    await writeAuditLogStrict('contract_sale', String(sale.id), 'contract_sale.inspection.override_authorised', {
+      ...actorAudit(actor), recipientMode, startsAt: startsAt.toISOString(), durationMinutes, ...requirements, requestId: cleanerRequestId,
+    })
+  }
   const { data: inspection, error } = await db.from('contract_sale_inspections').upsert(row, { onConflict: 'sale_id' }).select('id').single()
+  if (error?.code === '23P01') throw new ContractProductError('This time conflicts with another appointment or travel time. Choose a different time and preview again.', 409)
   if (error) throw error
   const description = `Product sale ${sale.sale_code}\nClient: ${context.client?.contact_name || 'Client'}\nCleaner: ${context.cleaner.business_name}\nNotes: ${clean(input.notes, 1000) || 'None'}`
   const availability = await getAvailabilityConfig()
@@ -1631,7 +1664,10 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
     : 'The inspection was saved, but at least one invitation was rejected. Retrying will skip recipients already sent.', 502)
   const { error: saleUpdateError } = await db.from('contract_product_sales').update({ status: 'inspection_scheduled', updated_by_staff_id: actor.id }).eq('id', sale.id)
   if (saleUpdateError) throw saleUpdateError
-  await writeAuditLogStrict('contract_sale', String(sale.id), 'contract_sale.inspection.scheduled', { ...actorAudit(actor), inspectionId: inspection.id, startsAt: startsAt.toISOString(), recipientMode, alreadySent })
+  await writeAuditLogStrict('contract_sale', String(sale.id), 'contract_sale.inspection.scheduled', {
+    ...actorAudit(actor), inspectionId: inspection.id, startsAt: startsAt.toISOString(), recipientMode, alreadySent,
+    ...(useOverride ? { adminOverride: true, ...requirements, requestId: cleanerRequestId } : {}),
+  })
   return { inspectionId: String(inspection.id), recipientMode, alreadySent }
 }
 

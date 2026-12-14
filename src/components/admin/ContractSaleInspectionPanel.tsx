@@ -7,12 +7,12 @@ import ActionToast, { type ActionToastTone } from '@/components/ActionToast'
 import { createRichEmailContent } from '@/lib/richEmailContent'
 import { INSPECTION_EMAIL_MERGE_FIELDS } from '@/lib/emailMergeFields'
 import type { ContractProduct } from '@/lib/contractProducts'
-import type { ContractSale, ContractSaleInspectionTemplate, InspectionRecipientMode } from '@/lib/contractSales'
+import type { ContractSale, ContractSaleInspectionTemplate, InspectionRecipientMode, InspectionRequirements } from '@/lib/contractSales'
 import type { ContractSaleChecklistData } from '@/lib/contractSaleChecklistPdf'
 
 type EmailDraft = { subject: string; bodyText: string; bodyHtml: string; bodyDocument?: Record<string, unknown> | null }
 type Preview = { to: string; from: string; subject: string; html: string; bodyText: string; bodyHtml: string; fingerprint: string }
-type ConfirmationPreview = { recipientMode: InspectionRecipientMode; client: Preview | null; cleaner: Preview; fingerprint: string }
+type ConfirmationPreview = { recipientMode: InspectionRecipientMode; client: Preview | null; cleaner: Preview; fingerprint: string; override: InspectionRequirements | null }
 
 function today() {
   const date = new Date()
@@ -73,6 +73,7 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
   const [drafts, setDrafts] = useState(() => templateDrafts(template))
   const [availabilityPreview, setAvailabilityPreview] = useState<Preview | null>(null)
   const [recipientMode, setRecipientMode] = useState<InspectionRecipientMode>(sale.inspection?.recipientMode ?? 'both')
+  const [overrideChecked, setOverrideChecked] = useState(false)
   const [confirmationPreview, setConfirmationPreview] = useState<ConfirmationPreview | null>(null)
   const [availabilityRequestId, setAvailabilityRequestId] = useState(() => crypto.randomUUID())
   const [confirmationRequestIds, setConfirmationRequestIds] = useState(() => ({ client: crypto.randomUUID(), cleaner: crypto.randomUUID() }))
@@ -91,6 +92,7 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
     const parts = sale.inspection ? appointmentParts(sale.inspection.startsAt, sale.inspection.timeZone) : null
     setAppointment({ date: parts?.date ?? '', time: parts?.time ?? '10:00', durationMinutes: String(sale.inspection?.durationMinutes ?? 60), location: sale.inspection?.location || sale.siteAddress, notes: sale.inspection?.notes ?? '' })
     setDrafts(templateDrafts(template)); setAvailabilityPreview(null); setConfirmationPreview(null)
+    setOverrideChecked(false)
     setChecklist(sale.checklist?.data ?? defaultChecklist(sale, product))
   }, [sale, product, template])
 
@@ -103,10 +105,16 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
   const recipients: Array<'client' | 'cleaner'> = cleanerOnly ? ['cleaner'] : ['client', 'cleaner']
   const primaryInvoice = sale.invoices.find((invoice) => invoice.invoiceType === 'sale' && invoice.status !== 'void')
     ?? sale.invoices.find((invoice) => invoice.invoiceType === 'deposit' && invoice.status !== 'void')
-  const depositConfirmed = Boolean(primaryInvoice && (primaryInvoice.invoiceType === 'sale'
-    ? primaryInvoice.paidCents >= primaryInvoice.depositRequiredIncGstCents : primaryInvoice.status === 'paid'))
+  const depositConfirmed = Boolean(primaryInvoice && primaryInvoice.paidCents >= (primaryInvoice.invoiceType === 'sale'
+    ? primaryInvoice.depositRequiredIncGstCents : primaryInvoice.totalIncGstCents))
   const agreementSigned = sale.agreement?.status === 'signed'
-  const canSchedule = depositConfirmed && agreementSigned && sale.status !== 'cancelled' && sale.inspection?.status !== 'completed'
+  const requirementsMet = depositConfirmed && agreementSigned
+  const active = !sale.handoverAt && sale.status !== 'completed' && sale.status !== 'cancelled' && sale.inspection?.status !== 'completed'
+  const canOverride = active && actorRole === 'owner' && cleanerOnly && !requirementsMet
+  const adminOverride = canOverride && overrideChecked
+  const canSchedule = active && (requirementsMet || adminOverride)
+  const previewMatches = confirmationPreview?.recipientMode === recipientMode && Boolean(confirmationPreview.override) === adminOverride
+  const outstanding = [!agreementSigned && 'signed cleaner agreement', !depositConfirmed && 'cleared deposit'].filter(Boolean).join(' and ')
 
   function appointmentChanged(next: typeof appointment) { setAppointment(next); setConfirmationPreview(null) }
   function draftChanged(kind: keyof typeof drafts, value: EmailDraft) {
@@ -143,7 +151,7 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
   }
 
   function confirmationPayload() {
-    return { recipientMode, ...emailPayload('cleaner'), ...(cleanerOnly ? {} : emailPayload('client')) }
+    return { recipientMode, ...(adminOverride ? { adminOverride: true } : {}), ...emailPayload('cleaner'), ...(cleanerOnly ? {} : emailPayload('client')) }
   }
 
   async function previewConfirmations() {
@@ -153,12 +161,16 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
       if (preview.recipientMode !== recipientMode || !preview.cleaner || !preview.fingerprint || (cleanerOnly ? preview.client !== null : !preview.client)) {
         throw new Error('The preview did not match your chosen recipients. Refresh and try again.')
       }
+      if (Boolean(preview.override) !== adminOverride || (preview.override &&
+        (preview.override.depositConfirmed !== depositConfirmed || preview.override.agreementSigned !== agreementSigned))) {
+        throw new Error('The inspection requirements have changed. Refresh the sale and preview again.')
+      }
       setConfirmationPreview(preview)
     } catch (error) { showMessage(error instanceof Error ? error.message : 'Unable to preview the confirmation emails.', 'error') }
   }
 
   async function schedule() {
-    if (!confirmationPreview || confirmationPreview.recipientMode !== recipientMode || busy || !canSchedule) return
+    if (!confirmationPreview || !previewMatches || busy || !canSchedule) return
     try {
       const result = await post('inspection.schedule', {
         ...confirmationPayload(), previewFingerprint: confirmationPreview.fingerprint,
@@ -170,7 +182,9 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
         return result.alreadySent?.includes(kind) ? `${name} already invited for this time.` : `${name} invitation sent.`
       })
       if (cleanerOnly) delivery.push('No client email or SMS was sent.')
+      if (adminOverride) delivery.push('Admin override recorded for this appointment.')
       showMessage(`Inspection scheduled. ${delivery.join(' ')}`)
+      setOverrideChecked(false)
       setConfirmationPreview(null); setConfirmationRequestIds({ client: crypto.randomUUID(), cleaner: crypto.randomUUID() })
       window.dispatchEvent(new Event('secure-cleaning:sale-alerts-changed')); await onRefresh()
     } catch (error) { showMessage(error instanceof Error ? error.message : 'Unable to schedule the inspection.', 'error') }
@@ -228,7 +242,7 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
 
     <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
       <h3 className="text-lg font-bold">2. Confirm the appointment</h3>
-      <p className="mt-1 text-sm text-gray-600">The chosen time overrides normal appointment availability. A known conflict may be reviewed, but does not prevent an owner or assigned agent from scheduling.</p>
+      <p className="mt-1 text-sm text-gray-600">You can book outside normal availability. Check your calendar first. A partner booking, deep clean or travel time may still block the time you choose.</p>
       <fieldset disabled={Boolean(busy)} className="mt-4 grid min-w-0 gap-4 md:grid-cols-2">
         <label className="text-sm font-medium">Date<input type="date" value={appointment.date} onChange={(event) => appointmentChanged({ ...appointment, date: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
         <label className="text-sm font-medium">Time<input type="time" value={appointment.time} onChange={(event) => appointmentChanged({ ...appointment, time: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
@@ -236,14 +250,13 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
         <label className="text-sm font-medium">Location<input value={appointment.location} onChange={(event) => appointmentChanged({ ...appointment, location: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
         <label className="text-sm font-medium md:col-span-2">Internal inspection notes<textarea rows={3} value={appointment.notes} onChange={(event) => appointmentChanged({ ...appointment, notes: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
       </fieldset>
-      {!agreementSigned || !depositConfirmed ? <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Before confirmations can be sent: {agreementSigned ? '' : 'upload the signed agreement'}{!agreementSigned && !depositConfirmed ? ' and ' : ''}{depositConfirmed ? '' : 'confirm the cleared deposit'}.</p> : null}
       <fieldset disabled={Boolean(busy)} className="mt-5 min-w-0 rounded-xl border border-teal-200 bg-teal-50 p-4">
         <legend className="px-1 text-sm font-bold">Send induction invitation to</legend>
         <div className="flex flex-wrap gap-x-6 gap-y-2">
           {(['both', 'cleaner_only'] as const).map((mode) => (
             <label key={mode} className="flex cursor-pointer items-center gap-2 py-1 text-sm font-semibold">
               <input type="radio" name="induction-recipients" className="h-4 w-4 accent-teal-700" checked={recipientMode === mode}
-                onChange={() => { setRecipientMode(mode); setConfirmationPreview(null) }} />
+                onChange={() => { setRecipientMode(mode); setOverrideChecked(false); setConfirmationPreview(null) }} />
               {mode === 'both' ? 'Client and cleaner' : 'Cleaner only'}
             </label>
           ))}
@@ -253,6 +266,19 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
           {' '}You still receive a staff copy for your calendar.
         </p>
       </fieldset>
+      {active && !requirementsMet ? <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+        <p>Still waiting for the {outstanding}.</p>
+        {canOverride ? <>
+          <label className="mt-3 flex cursor-pointer items-start gap-2 font-semibold">
+            <input type="checkbox" checked={overrideChecked} disabled={Boolean(busy)} className="mt-0.5 h-4 w-4 shrink-0 accent-teal-700"
+              onChange={(event) => { setOverrideChecked(event.target.checked); setConfirmationPreview(null) }} />
+            Admin override — schedule this induction and invite the cleaner only
+          </label>
+          <p className="mt-1 pl-6">This one-off approval is logged. The agreement and payment records stay unchanged.</p>
+        </> : <p className="mt-1">{actorRole === 'owner'
+          ? 'Select Cleaner only to book early with an admin override.'
+          : 'Only the owner can book early, and only for a cleaner-only invitation.'}</p>}
+      </div> : null}
       <fieldset disabled={Boolean(busy)} className={`mt-5 grid min-w-0 gap-5 ${cleanerOnly ? '' : 'xl:grid-cols-2'}`}>
         {recipients.map((kind) => (
           <div key={kind} className="min-w-0 rounded-xl border border-gray-200 p-4">
@@ -274,10 +300,13 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
         <button type="button" onClick={() => void previewConfirmations()} disabled={Boolean(busy) || !appointment.date || !appointment.time || !appointment.location} className="rounded-lg bg-gray-900 px-4 py-2 font-semibold text-white disabled:opacity-50">
           {cleanerOnly ? 'Preview cleaner confirmation' : 'Preview both confirmations'}
         </button>
-        <button type="button" onClick={() => void schedule()} disabled={Boolean(busy) || !canSchedule || confirmationPreview?.recipientMode !== recipientMode} className="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50">
+        <button type="button" onClick={() => void schedule()} disabled={Boolean(busy) || !canSchedule || !previewMatches} className="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50">
           {busy === 'inspection.schedule' ? 'Scheduling...' : cleanerOnly ? 'Schedule & send to cleaner only' : <>Schedule &amp; send separate invites</>}
         </button>
       </div>
+      {adminOverride ? <p className="mt-2 text-sm font-medium text-amber-900" role="status">
+        {previewMatches ? `Admin override active. Still waiting for the ${outstanding}.` : 'Preview the cleaner confirmation with the admin override before sending.'}
+      </p> : canOverride ? <p className="mt-2 text-sm text-amber-900">To book early, tick Admin override above and preview again.</p> : null}
       {confirmationPreview ? <div className={`mt-5 grid gap-5 ${cleanerOnly ? '' : 'xl:grid-cols-2'}`}>
         {recipients.map((kind) => {
           const preview = confirmationPreview[kind]

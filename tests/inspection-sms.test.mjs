@@ -1,5 +1,5 @@
 import test from 'node:test'
-import { inductionFixture, bothRequest, cleanerRequest, staff } from './fixtures/induction.mjs'
+import { inductionFixture, bothRequest, cleanerRequest, owner, staff } from './fixtures/induction.mjs'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import ts from 'typescript'
@@ -148,6 +148,91 @@ test('cleaner-only still enforces regional access, cancellation, deposit, signed
   f.data.contract_product_sales.status = 'cancelled'
   await assert.rejects(f.schedule(request), /cancelled/)
   assert.equal(f.sends.length + f.writes.length + f.events.length + f.receipts.length, 0)
+})
+
+const earlyInduction = { ...cleanerRequest, adminOverride: true }
+
+test('owner can approve one early cleaner-only induction without clearing any outstanding requirements', async () => {
+  for (const [depositConfirmed, agreementSigned] of [[false, false], [true, false], [false, true]]) {
+    const f = inductionFixture()
+    if (!depositConfirmed) f.data.contract_sale_payment_allocations = []
+    if (!agreementSigned) f.data.contract_sale_agreements.status = 'sent'
+    f.data.contract_product_sales.status = depositConfirmed ? 'inspection_ready' : 'deposit_due'
+    const before = structuredClone(f.data)
+    await assert.rejects(f.run(cleanerRequest, owner), /deposit|signed agreement/)
+    const preview = await f.preview(earlyInduction, owner)
+    assert.equal(preview.client, null)
+    assert.deepEqual({ ...preview.override }, { depositConfirmed, agreementSigned })
+    assert.equal(f.audit.length + f.writes.length + f.events.length + f.sends.length, 0)
+    await f.schedule({ ...earlyInduction, previewFingerprint: preview.fingerprint }, owner)
+    assert.deepEqual(f.sends.map(x => x.to), ['cleaner@example.test', owner.email])
+    assert.equal(f.events.length, 1)
+    assert.equal(f.events[0].startsAt.toISOString(), '2099-01-11T23:00:00.000Z')
+    assert.equal(f.receipts.length, 0)
+    assert.equal(f.data.contract_sale_inspections.status, 'scheduled')
+    assert.equal(f.data.contract_product_sales.status, 'inspection_scheduled')
+    assert.deepEqual(f.history.map(x => x.message_type), ['cleaner_confirmation'])
+    for (const table of ['contract_sale_agreements', 'contract_sale_payment_allocations', 'contract_sale_invoices']) {
+      assert.deepEqual(f.data[table], before[table])
+    }
+    assert.ok(f.writes.every(w => ['contract_sale_inspections', 'contract_product_sales', 'contract_sale_inspection_messages'].includes(w.table)))
+    assert.equal(f.audit[0][2], 'contract_sale.inspection.override_authorised')
+    assert.equal(f.audit[0][3].actorId, owner.id)
+    assert.equal(f.audit[0][3].depositConfirmed, depositConfirmed)
+    assert.equal(f.audit[0][3].agreementSigned, agreementSigned)
+    assert.equal(f.audit.at(-1)[3].adminOverride, true)
+    assert.doesNotMatch(f.sends[0].html + calendarText(f.sends[0]), /override|deposit|private notes/i)
+  }
+})
+
+test('early induction cannot be authorised by a manager, regional agent, forged role, or client-inclusive request', async () => {
+  const f = inductionFixture()
+  f.data.contract_sale_payment_allocations = []
+  const preview = await f.preview(earlyInduction, owner)
+  const request = { ...earlyInduction, role: 'owner', actorRole: 'owner', previewFingerprint: preview.fingerprint }
+  for (const actor of [staff, { ...staff, role: 'manager' }]) {
+    await assert.rejects(f.preview(request, actor), /Only the owner/)
+    await assert.rejects(f.schedule(request, actor), /Only the owner/)
+  }
+  for (const change of [{ recipientMode: undefined }, { recipientMode: 'both' }, { adminOverride: 'true' }, { adminOverride: 1 }]) {
+    await assert.rejects(f.preview({ ...request, ...change }, owner), /override/)
+    await assert.rejects(f.schedule({ ...request, ...change }, owner), /override/)
+  }
+  await assert.rejects(f.run({ ...bothRequest, adminOverride: true }, owner), /cleaner-only/)
+  await assert.rejects(f.run(bothRequest, owner), /deposit/)
+  assert.equal(f.audit.length + f.sends.length + f.writes.length + f.events.length + f.receipts.length, 0)
+})
+
+test('override must be previewed against the same time and outstanding checks, and cannot reopen a closed sale', async () => {
+  const f = inductionFixture()
+  await assert.rejects(f.preview(earlyInduction, owner), /without the override/)
+  f.data.contract_sale_payment_allocations = [{ amount_cents: 49999 }]
+  const normal = await f.preview(cleanerRequest, owner)
+  const approved = await f.preview(earlyInduction, owner)
+  assert.notEqual(normal.fingerprint, approved.fingerprint)
+  const request = { ...earlyInduction, previewFingerprint: approved.fingerprint }
+  await assert.rejects(f.schedule({ ...request, adminOverride: false }, owner), /deposit/)
+  await assert.rejects(f.schedule({ ...request, previewFingerprint: normal.fingerprint }, owner), /Preview/)
+  await assert.rejects(f.schedule({ ...request, time: '13:00' }, owner), /Preview/)
+  f.data.contract_sale_agreements.status = 'sent'
+  await assert.rejects(f.schedule(request, owner), /Preview/)
+  f.data.contract_sale_inspections = { status: 'completed' }
+  await assert.rejects(f.schedule(request, owner), /completed/)
+  f.data.contract_sale_inspections = null
+  f.data.contract_product_sales.handover_at = '2099-01-01'
+  await assert.rejects(f.schedule(request, owner), /handed over/)
+  f.data.contract_product_sales.status = 'cancelled'
+  await assert.rejects(f.schedule(request, owner), /cancelled/)
+  assert.equal(f.sends.length + f.writes.length + f.events.length + f.receipts.length + f.audit.length, 0)
+})
+
+test('calendar conflicts still stop early induction delivery and the override is recorded before side effects', async () => {
+  const f = inductionFixture()
+  f.data.contract_sale_agreements = null
+  f.data.timeConflict = true
+  await assert.rejects(f.run(earlyInduction, owner), /conflicts with another appointment/)
+  assert.equal(f.sends.length + f.writes.length + f.events.length + f.receipts.length, 0)
+  assert.deepEqual(f.audit.map(entry => entry[2]), ['contract_sale.inspection.override_authorised'])
 })
 
 test('same slot and mailbox use matching provider keys across modes, with different keys for a new time', async () => {

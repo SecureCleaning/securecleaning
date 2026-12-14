@@ -16,6 +16,7 @@ const script = new vm.Script(ts.transpileModule(source, {
 }).outputText)
 
 export const staff = { id: 'staff', role: 'agent', productState: 'NSW', availabilityAssigneeId: 'agent', email: 'agent@example.test', displayName: 'Sample Agent' }
+export const owner = { ...staff, id: 'owner', role: 'owner', email: 'owner@example.test', displayName: 'Sample Owner' }
 export const cleanerRequest = {
   saleId: 'sale', date: '2099-01-12', time: '10:00', durationMinutes: 60, location: 'Example Street', notes: 'Private notes',
   recipientMode: 'cleaner_only', cleanerSubject: 'Site induction', cleanerBodyText: 'Hi <<cleaner_first_name>>, please attend at <<inspection_time>>.',
@@ -35,13 +36,14 @@ export function inductionFixture(failRecipient) {
     clients: { email: 'client@example.test', phone: '0412345678', contact_name: 'Alex' },
     cleaners: { email: 'cleaner@example.test', contact_name: 'Casey', business_name: 'Test Cleaning' },
     contract_sale_invoices: [{ id: 'invoice', invoice_type: 'sale', deposit_required_inc_gst_cents: 50000 }],
-    contract_sale_inspections: null, contract_sale_payment_allocations: [{ amount_cents: 50000 }], contract_sale_agreements: { id: 'agreement' },
+    contract_sale_inspections: null, contract_sale_payment_allocations: [{ amount_cents: 50000 }], contract_sale_agreements: { id: 'agreement', status: 'signed' },
   }
   const db = { from(table) {
     let mutation, value
     const query = new Proxy({}, { get(_, name) {
       if (name === 'then') return resolve => {
         if (mutation) {
+          if (mutation === 'upsert' && table === 'contract_sale_inspections' && data.timeConflict) return resolve({ data: null, error: { code: '23P01' } })
           writes.push({ table, mutation, value })
           if (table === 'contract_sale_inspection_messages') history.push(value)
           else data[table] = { id: 'inspection', ...data[table], ...value }
@@ -76,6 +78,6 @@ export function inductionFixture(failRecipient) {
   script.runInNewContext({ exports: mod, Buffer, Date, Intl, process: { env: {} }, require: name => mocks[name] ?? {} })
   const preview = (request, actor = staff) => mod.previewContractSaleInspectionConfirmations(actor, request)
   const schedule = (request, actor = staff) => mod.scheduleContractSaleInspection(actor, request)
-  const run = async request => schedule({ ...request, previewFingerprint: (await preview(request)).fingerprint })
+  const run = async (request, actor = staff) => schedule({ ...request, previewFingerprint: (await preview(request, actor)).fingerprint }, actor)
   return { data, sends, deliveryKeys, receipts, events, history, audit, writes, preview, schedule, run, template: mod.DEFAULT_CONTRACT_SALE_INSPECTION_TEMPLATE }
 }

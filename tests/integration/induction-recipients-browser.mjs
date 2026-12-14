@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 import postcss from 'postcss'
 import tailwindcss from 'tailwindcss'
-import { inductionFixture, staff } from '../fixtures/induction.mjs'
+import { inductionFixture, owner, staff } from '../fixtures/induction.mjs'
 
 const { build } = await import(pathToFileURL(process.env.ESBUILD_MODULE).href)
 const { chromium } = await import(pathToFileURL(process.env.PLAYWRIGHT_MODULE).href)
@@ -12,8 +12,8 @@ const output = await build({
     import {createRoot} from 'react-dom/client'
     import Panel from '@/components/admin/ContractSaleInspectionPanel'
     const root = createRoot(document.getElementById('root'))
-    window.showPanel = sale => root.render(<Panel sale={sale} product={null} template={window.template}
-      actorRole="agent" onRefresh={async () => { window.refreshed = true }} />)
+    window.showPanel = (sale, role = 'agent') => root.render(<Panel key={role} sale={sale} product={null} template={window.template}
+      actorRole={role} onRefresh={async () => { window.refreshed = true }} />)
   `, resolveDir: process.cwd(), loader: 'tsx' },
   bundle: true, write: false, outdir: 'out', jsx: 'automatic', platform: 'browser',
   define: { 'process.env.NODE_ENV': '"production"' },
@@ -32,7 +32,7 @@ const html = `<!doctype html><html lang="en"><head><meta name="viewport" content
 const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' })
 try {
   for (const width of [1360, 390]) {
-    const f = inductionFixture()
+    let f = inductionFixture(), actor = staff
     const errors = [], requests = []
     const page = await browser.newPage({ viewport: { width, height: 1000 } })
     page.setDefaultTimeout(9000)
@@ -43,9 +43,9 @@ try {
       if (request.url() !== 'https://induction.test/api/admin/contract-sales') return route.abort()
       const body = request.postDataJSON()
       requests.push(body)
-      if (body.action === 'inspection-confirmations.preview') return route.fulfill({ json: { result: await f.preview(body) } })
+      if (body.action === 'inspection-confirmations.preview') return route.fulfill({ json: { result: await f.preview(body, actor) } })
       assert.equal(body.action, 'inspection.schedule')
-      return route.fulfill({ json: { result: await f.schedule(body) } })
+      return route.fulfill({ json: { result: await f.schedule(body, actor) } })
     })
     await page.goto('https://induction.test/')
     await page.addScriptTag({ content: output.outputFiles.find(x => x.path.endsWith('.js')).text })
@@ -107,8 +107,64 @@ try {
     await panel.getByText('Cleaner only · sent', { exact: false }).first().waitFor()
     assert.ok(await only.isChecked())
     assert.ok(await send.isDisabled())
+
+    // Reproduce an issued invoice, no allocations, and an agreement sent but not signed.
+    f = inductionFixture()
+    f.data.contract_sale_payment_allocations = []
+    f.data.contract_sale_agreements.status = 'sent'
+    f.data.contract_product_sales.status = 'deposit_due'
+    const earlySale = { ...sale, status: 'deposit_due', agreement: { status: 'sent' },
+      invoices: [{ invoiceType: 'sale', status: 'issued', paidCents: 0, depositRequiredIncGstCents: 50000 }] }
+    const override = panel.getByRole('checkbox', { name: /Admin override/ })
+    await page.evaluate(record => { window.refreshed = false; window.showPanel(record) }, earlySale)
+    await panel.getByText(/Only the owner can book early/).waitFor()
+    await only.check()
+    assert.equal(await override.count(), 0)
+    assert.ok(await send.isDisabled())
+    actor = owner
+    await page.evaluate(record => window.showPanel(record, 'owner'), earlySale)
+    await panel.getByText(/Select Cleaner only to book early/).waitFor()
+    await only.check()
+    await override.waitFor()
+    await panel.locator('input[type=date]').fill('2099-01-12')
+    assert.equal(await panel.locator('input[type=date]').inputValue(), '2099-01-12')
+    assert.ok(!await override.isChecked())
+    await preview.click()
+    await panel.locator('iframe').waitFor()
+    assert.ok(await send.isDisabled())
+    await override.check()
+    assert.equal(await panel.locator('iframe').count(), 0)
+    await preview.click()
+    await panel.locator('iframe').waitFor()
+    assert.ok(await send.isEnabled())
+    await both.check()
+    assert.equal(await override.count(), 0)
+    assert.ok(await panel.getByRole('button', { name: 'Schedule & send separate invites' }).isDisabled())
+    await only.check()
+    assert.ok(!await override.isChecked())
+    await override.check()
+    await preview.click()
+    await panel.frameLocator('iframe').getByText('Hi Casey,', { exact: true }).waitFor()
+    await panel.locator('input[type=time]').fill('12:30')
+    assert.ok(await send.isDisabled())
+    await preview.click()
+    await panel.frameLocator('iframe').getByText('Hi Casey,', { exact: true }).waitFor()
+    await panel.getByText(/Admin override active/).waitFor()
+    assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+    await panel.screenshot({ path: `/tmp/sc-induction-override-${width}.png` })
+    await send.click()
+    await page.waitForFunction(() => window.refreshed)
+    assert.ok(!await override.isChecked())
+    assert.ok(await send.isDisabled())
+    assert.equal(requests.at(-1).adminOverride, true)
+    assert.equal(requests.at(-1).recipientMode, 'cleaner_only')
+    assert.deepEqual(f.sends.map(x => x.to), ['cleaner@example.test', owner.email])
+    assert.equal(f.receipts.length, 0)
+    assert.equal(f.events.length, 1)
+    assert.equal(f.events[0].startsAt.toISOString(), '2099-01-12T01:30:00.000Z')
+    assert.equal(f.audit.at(-1)[3].adminOverride, true)
     assert.deepEqual(errors, [])
-    console.log(`${width}px passed. Local test delivered only to simulated cleaner and staff. No client SMS.`)
+    console.log(`${width}px passed. Standard and early invitations reached the simulated cleaner and staff only. No client SMS.`)
     await page.close()
   }
 } finally { await browser.close() }
