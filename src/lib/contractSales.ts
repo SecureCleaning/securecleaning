@@ -54,6 +54,7 @@ import {
 } from '@/lib/contractSalePolicy'
 
 type Row = Record<string, unknown>
+export type InspectionRecipientMode = 'both' | 'cleaner_only'
 
 export type ContractSaleInvoice = {
   id: string
@@ -147,6 +148,7 @@ export type ContractSale = {
     timeZone: string
     location: string
     inviteStatus: string
+    recipientMode: InspectionRecipientMode
     calendarStatus: string
     calendarError: string
     notes: string
@@ -548,7 +550,7 @@ export async function getContractSaleWorkspace(actor: ContractProductActor) {
     saleIds.length ? db.from('contract_sale_invoices').select(INVOICE_SELECT).in('sale_id', saleIds).order('issued_at', { ascending: false }) : Promise.resolve({ data: [], error: null }),
     saleIds.length ? db.from('contract_sale_invoice_email_deliveries').select('id, invoice_id, sale_id, delivery_kind, recipient_email_snapshot, subject_snapshot, delivery_status, provider_message_id, attachment_names_snapshot, sent_at, created_at').in('sale_id', saleIds).order('created_at', { ascending: false }) : Promise.resolve({ data: [], error: null }),
     saleIds.length ? db.from('contract_sale_payments').select(PAYMENT_SELECT).in('sale_id', saleIds).order('created_at', { ascending: false }) : Promise.resolve({ data: [], error: null }),
-    saleIds.length ? db.from('contract_sale_inspections').select('id, sale_id, status, starts_at, duration_minutes, time_zone, location_snapshot, invite_status, calendar_status, calendar_error, notes').in('sale_id', saleIds) : Promise.resolve({ data: [], error: null }),
+    saleIds.length ? db.from('contract_sale_inspections').select('id, sale_id, status, starts_at, duration_minutes, time_zone, location_snapshot, invite_status, client_subject_snapshot, cleaner_subject_snapshot, calendar_status, calendar_error, notes').in('sale_id', saleIds) : Promise.resolve({ data: [], error: null }),
     saleIds.length ? db.from('contract_sale_agreements').select('id, sale_id, version, agreement_type, status, content_snapshot, signed_at, signed_file_name, document_correction_pending').in('sale_id', saleIds).order('version', { ascending: false }) : Promise.resolve({ data: [], error: null }),
     saleIds.length ? db.from('contract_sale_client_service_agreements').select('id, sale_id, version, status, content_snapshot, details_snapshot, signed_at, signed_file_name').in('sale_id', saleIds).order('version', { ascending: false }) : Promise.resolve({ data: [], error: null }),
     saleIds.length ? db.from('contract_sale_payment_plans').select('id, sale_id, version, status, terms_snapshot, opening_paid_cents').in('sale_id', saleIds).order('version', { ascending: false }) : Promise.resolve({ data: [], error: null }),
@@ -655,6 +657,7 @@ export async function getContractSaleWorkspace(actor: ContractProductActor) {
       inspection: (() => { const row = (inspectionsResult.data ?? []).find((item) => String(item.sale_id) === String(sale.id)); return row ? {
         id: String(row.id), status: String(row.status), startsAt: String(row.starts_at), durationMinutes: Number(row.duration_minutes),
         timeZone: String(row.time_zone), location: String(row.location_snapshot), inviteStatus: String(row.invite_status),
+        recipientMode: row.cleaner_subject_snapshot && !row.client_subject_snapshot ? 'cleaner_only' : 'both',
         calendarStatus: String(row.calendar_status ?? 'email_fallback'), calendarError: String(row.calendar_error ?? ''), notes: String(row.notes ?? ''),
       } : null })(),
       checklist: (() => { const row = (checklistsResult.data ?? []).find((item) => String(item.sale_id) === String(sale.id)); return row ? {
@@ -1349,7 +1352,13 @@ async function inspectionEmailContext(actor: ContractProductActor, input: Record
 export async function previewContractSaleInspectionEmail(actor: ContractProductActor, input: Record<string, unknown>) {
   const kind = clean(input.kind, 30) as InspectionEmailKind
   if (!['availability', 'client', 'cleaner'].includes(kind)) throw new ContractProductError('Select an inspection email to preview.')
-  const { sale, context, values } = await inspectionEmailContext(actor, input)
+  return inspectionPreview(actor, input, kind, await inspectionEmailContext(actor, input))
+}
+
+function inspectionPreview(
+  actor: ContractProductActor, input: Record<string, unknown>, kind: InspectionEmailKind,
+  { sale, context, values }: Awaited<ReturnType<typeof inspectionEmailContext>>,
+) {
   const draft = parseInspectionEmailDraft(input, kind)
   const rendered = renderContractSaleInspectionEmail(kind, draft, values)
   const to = kind === 'cleaner' ? normalizeInvoiceEmail(context.cleaner.email) : normalizeInvoiceEmail(context.client?.email)
@@ -1402,10 +1411,29 @@ export async function sendContractSaleInspectionAvailabilityRequest(actor: Contr
 }
 
 export async function previewContractSaleInspectionConfirmations(actor: ContractProductActor, input: Record<string, unknown>) {
-  const client = await previewContractSaleInspectionEmail(actor, { ...input, kind: 'client' })
-  const cleaner = await previewContractSaleInspectionEmail(actor, { ...input, kind: 'cleaner' })
-  const fingerprint = inspectionEmailFingerprint({ client: client.fingerprint, cleaner: cleaner.fingerprint })
-  return { client, cleaner, fingerprint }
+  return inspectionConfirmations(actor, input, await inspectionEmailContext(actor, input))
+}
+
+function inspectionConfirmations(
+  actor: ContractProductActor, input: Record<string, unknown>, resolved: Awaited<ReturnType<typeof inspectionEmailContext>>,
+) {
+  // A legacy panel omits the mode and supplies a fingerprint for both messages.
+  const recipientMode = input.recipientMode === undefined ? 'both' : input.recipientMode
+  if (recipientMode !== 'both' && recipientMode !== 'cleaner_only') throw new ContractProductError('Select who should receive the induction invitation.')
+  const client = recipientMode === 'both' ? inspectionPreview(actor, input, 'client', resolved) : null
+  const cleaner = inspectionPreview(actor, input, 'cleaner', resolved)
+  const staffEmail = normalizeInvoiceEmail(actor.email)
+  if (!client) {
+    const clientEmail = normalizeInvoiceEmail(resolved.context.client?.email)
+    if (clientEmail && (clientEmail === cleaner.to || clientEmail === staffEmail)) {
+      throw new ContractProductError('The client shares the cleaner or staff email address. Check the addresses before sending to the cleaner only.', 409)
+    }
+    if (cleaner.to === staffEmail) throw new ContractProductError('Use separate email addresses for the cleaner and the private staff copy.', 409)
+  }
+  const fingerprint = inspectionEmailFingerprint(client
+    ? { client: client.fingerprint, cleaner: cleaner.fingerprint }
+    : { recipientMode, cleaner: cleaner.fingerprint, staffEmail })
+  return { recipientMode, client, cleaner, fingerprint }
 }
 
 export async function saveContractSaleChecklist(actor: ContractProductActor, input: Record<string, unknown>) {
@@ -1450,7 +1478,8 @@ function inspectionIcs(input: { uid: string; startsAt: Date; durationMinutes: nu
 }
 
 export async function scheduleContractSaleInspection(actor: ContractProductActor, input: Record<string, unknown>) {
-  const sale = await getAuthorizedSale(actor, clean(input.saleId, 100))
+  const resolved = await inspectionEmailContext(actor, input)
+  const { sale, context } = resolved
   const db = getAdminSupabase()
   const [{ data: invoiceRows, error: depositError }, { data: existingInspection, error: inspectionReadError }] = await Promise.all([
     db.from('contract_sale_invoices').select('id, invoice_type, status, total_inc_gst_cents, deposit_required_inc_gst_cents').eq('sale_id', sale.id).in('invoice_type', ['sale', 'deposit']).neq('status', 'void'),
@@ -1475,29 +1504,26 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
   const time = clean(input.time, 10)
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new ContractProductError('Enter a valid inspection time.')
   const durationMinutes = Math.round(Number(input.durationMinutes))
-  if (durationMinutes < 15 || durationMinutes > 480) throw new ContractProductError('Inspection duration must be between 15 and 480 minutes.')
-  const context = await loadSaleContext(sale)
+  if (!Number.isFinite(durationMinutes) || durationMinutes < 15 || durationMinutes > 480) throw new ContractProductError('Inspection duration must be between 15 and 480 minutes.')
   const clientEmail = normalizeInvoiceEmail(context.client?.email)
-  const cleanerEmail = normalizeInvoiceEmail(context.cleaner.email)
   const staffEmail = normalizeInvoiceEmail(actor.email)
-  if (!clientEmail || !cleanerEmail || !staffEmail) throw new ContractProductError('The client, cleaner, and staff account all need valid email addresses.', 409)
   const timeZone = inspectionTimeZone(context.product.state)
   if (!timeZone) throw new ContractProductError('The product needs a supported Australian state before an inspection can be scheduled.', 409)
   const startsAt = getDateTimeInTimeZone(date, time, timeZone)
   if (Number.isNaN(startsAt.getTime())) throw new ContractProductError('Enter a valid inspection date and time.')
   const location = clean(input.location, 500) || [context.site?.address, context.site?.suburb, context.site?.postcode].filter(Boolean).join(', ')
   if (!location) throw new ContractProductError('Enter the inspection location.')
-  const confirmationPreview = await previewContractSaleInspectionConfirmations(actor, input)
-  if (input.previewFingerprint !== confirmationPreview.fingerprint) throw new ContractProductError('The appointment or email wording changed after preview. Preview both confirmations again.', 409)
+  const confirmationPreview = inspectionConfirmations(actor, input, resolved)
+  if (input.previewFingerprint !== confirmationPreview.fingerprint) throw new ContractProductError('The recipients, appointment or wording changed. Preview the invitation again.', 409)
+  const { client, cleaner, recipientMode } = confirmationPreview
   const clientRequestId = clean(input.clientRequestId, 100)
   const cleanerRequestId = clean(input.cleanerRequestId, 100)
-  if (![clientRequestId, cleanerRequestId].every((value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value))) {
+  const requestIds = client ? [clientRequestId, cleanerRequestId] : [cleanerRequestId]
+  if (!requestIds.every((value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value))) {
     throw new ContractProductError('Refresh and preview the inspection emails again.', 409)
   }
-  const clientDraft = parseInspectionEmailDraft(input, 'client')
-  const cleanerDraft = parseInspectionEmailDraft(input, 'cleaner')
   type InviteOutcome = { recipient: 'client' | 'cleaner' | 'staff'; email: string; status: 'sending' | 'sent' | 'failed' | 'unknown'; providerMessageId?: string; error?: string }
-  const sameAppointment = existingInspection?.starts_at === startsAt.toISOString()
+  const sameAppointment = existingInspection && Date.parse(existingInspection.starts_at) === startsAt.getTime()
   const outcomes: InviteOutcome[] = sameAppointment && Array.isArray(existingInspection?.provider_message_ids)
     ? (existingInspection.provider_message_ids as InviteOutcome[]).filter((item) => item && typeof item === 'object' && typeof item.recipient === 'string')
     : []
@@ -1505,17 +1531,16 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
     sale_id: sale.id, status: 'scheduled', starts_at: startsAt.toISOString(), duration_minutes: durationMinutes,
     time_zone: timeZone, location_snapshot: location, client_name_snapshot: context.client?.contact_name || 'Client',
     client_email_snapshot: clientEmail, cleaner_name_snapshot: context.cleaner.contact_name,
-    cleaner_email_snapshot: cleanerEmail, staff_name_snapshot: actor.displayName, staff_email_snapshot: staffEmail,
+    cleaner_email_snapshot: cleaner.to, staff_name_snapshot: actor.displayName, staff_email_snapshot: staffEmail,
     notes: clean(input.notes, 1000) || null, invite_status: 'pending', provider_message_ids: outcomes, invite_error: null, scheduled_by_staff_id: actor.id,
-    client_subject_snapshot: confirmationPreview.client.subject, client_body_text_snapshot: confirmationPreview.client.bodyText,
-    client_body_html_snapshot: confirmationPreview.client.bodyHtml, client_body_document_snapshot: clientDraft.bodyDocument,
-    cleaner_subject_snapshot: confirmationPreview.cleaner.subject, cleaner_body_text_snapshot: confirmationPreview.cleaner.bodyText,
-    cleaner_body_html_snapshot: confirmationPreview.cleaner.bodyHtml, cleaner_body_document_snapshot: cleanerDraft.bodyDocument,
+    client_subject_snapshot: client?.subject ?? null, client_body_text_snapshot: client?.bodyText ?? null,
+    client_body_html_snapshot: client?.bodyHtml ?? null, client_body_document_snapshot: client?.bodyDocument ?? null,
+    cleaner_subject_snapshot: cleaner.subject, cleaner_body_text_snapshot: cleaner.bodyText,
+    cleaner_body_html_snapshot: cleaner.bodyHtml, cleaner_body_document_snapshot: cleaner.bodyDocument,
   }
   const { data: inspection, error } = await db.from('contract_sale_inspections').upsert(row, { onConflict: 'sale_id' }).select('id').single()
   if (error) throw error
   const description = `Product sale ${sale.sale_code}\nClient: ${context.client?.contact_name || 'Client'}\nCleaner: ${context.cleaner.business_name}\nNotes: ${clean(input.notes, 1000) || 'None'}`
-  const ics = inspectionIcs({ uid: String(inspection.id), startsAt, durationMinutes, location, description })
   const availability = await getAvailabilityConfig()
   const senderAssignee = actor.availabilityAssigneeId
     ? getAvailabilityAssignee(availability, actor.availabilityAssigneeId)
@@ -1548,12 +1573,14 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
       : 'The direct calendar write was unavailable. Use the attached calendar invitation.'
   const staffHtml = `<div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;color:#1f2937"><p>Your Secure Cleaning site inspection has been scheduled.</p><p><strong>${escapeHtml(date)} at ${escapeHtml(time)}</strong><br>${escapeHtml(location)}</p><p>${escapeHtml(description).replaceAll('\n', '<br>')}</p><p>${staffCalendarMessage}</p></div>`
   const recipients: Array<{ recipient: InviteOutcome['recipient']; email: string; name: string; subject: string; html: string; bodyText: string; bodyHtml: string; bodyDocument: Record<string, unknown> | null; requestId?: string }> = [
-    { recipient: 'client', email: clientEmail, name: context.client?.contact_name || 'Client', subject: confirmationPreview.client.subject, html: confirmationPreview.client.html, bodyText: confirmationPreview.client.bodyText, bodyHtml: confirmationPreview.client.bodyHtml, bodyDocument: clientDraft.bodyDocument, requestId: clientRequestId },
-    { recipient: 'cleaner', email: cleanerEmail, name: context.cleaner.contact_name, subject: confirmationPreview.cleaner.subject, html: confirmationPreview.cleaner.html, bodyText: confirmationPreview.cleaner.bodyText, bodyHtml: confirmationPreview.cleaner.bodyHtml, bodyDocument: cleanerDraft.bodyDocument, requestId: cleanerRequestId },
+    { recipient: 'cleaner', email: cleaner.to, name: context.cleaner.contact_name, ...cleaner, requestId: cleanerRequestId },
     { recipient: 'staff', email: staffEmail, name: actor.displayName, subject: `Site inspection - ${sale.sale_code}`, html: staffHtml, bodyText: description, bodyHtml: staffHtml, bodyDocument: null },
   ]
+  if (client) recipients.unshift({ recipient: 'client', email: client.to, name: context.client?.contact_name || 'Client', ...client, requestId: clientRequestId })
+  const alreadySent: InviteOutcome['recipient'][] = []
   for (const target of recipients) {
     const prior = outcomes.find((item) => item.recipient === target.recipient && item.email === target.email)
+    if (prior?.status === 'sent') alreadySent.push(target.recipient)
     if (prior && ['sent', 'unknown', 'sending'].includes(prior.status)) continue
     const claimed: InviteOutcome = { recipient: target.recipient, email: target.email, status: 'sending' }
     const priorIndex = outcomes.findIndex((item) => item.recipient === target.recipient)
@@ -1562,7 +1589,15 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
     const { error: claimError } = await db.from('contract_sale_inspections').update({ provider_message_ids: outcomes }).eq('id', inspection.id)
     if (claimError) throw claimError
     try {
-      const result = await sendEmailOrThrow({ from: process.env.FROM_EMAIL ?? 'quotes@securecleaning.com.au', to: target.email, replyTo: staffEmail, subject: target.subject, html: target.html, ...(target.recipient === 'staff' ? {} : { text: target.bodyText }), attachments: [{ filename: `inspection-${sale.sale_code}.ics`, content: Buffer.from(ics).toString('base64') }] }) as { id?: string } | null
+      // The staff calendar contains internal notes. External invitations use only their own previewed text.
+      const ics = inspectionIcs({ uid: String(inspection.id), startsAt, durationMinutes, location, description: target.bodyText })
+      // Concurrent requests for the same slot share a delivery key, even when one includes the client.
+      const idempotencyKey = 'induction-' + inspectionEmailFingerprint([sale.id, startsAt.getTime(), target.recipient, target.email])
+      const result = await sendEmailOrThrow({ from: process.env.FROM_EMAIL ?? 'quotes@securecleaning.com.au',
+        to: target.email, replyTo: staffEmail, subject: target.subject, html: target.html,
+        ...(target.recipient === 'staff' ? {} : { text: target.bodyText }),
+        attachments: [{ filename: `inspection-${sale.sale_code}.ics`, content: Buffer.from(ics).toString('base64') }],
+      }, { idempotencyKey }) as { id?: string } | null
       if (target.recipient === 'client') await recordInspectionEmailSms({
         entityType: 'sale_inspection', entityRef: String(inspection.id), kind: 'confirmation',
         phone: String(context.client?.phone || ''), email: target.email, providerMessageId: result?.id,
@@ -1586,7 +1621,7 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
     const { error: outcomeError } = await db.from('contract_sale_inspections').update({ provider_message_ids: outcomes }).eq('id', inspection.id)
     if (outcomeError) throw outcomeError
   }
-  const unresolved = outcomes.filter((item) => item.status !== 'sent')
+  const unresolved = outcomes.filter((item) => item.status !== 'sent' && recipients.some((target) => target.recipient === item.recipient && target.email === item.email))
   const inviteStatus = unresolved.some((item) => item.status === 'unknown' || item.status === 'sending') ? 'unknown' : unresolved.length ? 'failed' : 'sent'
   const inviteError = unresolved.map((item) => `${item.recipient}: ${item.error || item.status}`).join('; ') || null
   const { error: inviteUpdateError } = await db.from('contract_sale_inspections').update({ invite_status: inviteStatus, invite_error: inviteError, provider_message_ids: outcomes }).eq('id', inspection.id)
@@ -1596,8 +1631,8 @@ export async function scheduleContractSaleInspection(actor: ContractProductActor
     : 'The inspection was saved, but at least one invitation was rejected. Retrying will skip recipients already sent.', 502)
   const { error: saleUpdateError } = await db.from('contract_product_sales').update({ status: 'inspection_scheduled', updated_by_staff_id: actor.id }).eq('id', sale.id)
   if (saleUpdateError) throw saleUpdateError
-  await writeAuditLogStrict('contract_sale', String(sale.id), 'contract_sale.inspection.scheduled', { ...actorAudit(actor), inspectionId: inspection.id, startsAt: startsAt.toISOString() })
-  return { inspectionId: String(inspection.id) }
+  await writeAuditLogStrict('contract_sale', String(sale.id), 'contract_sale.inspection.scheduled', { ...actorAudit(actor), inspectionId: inspection.id, startsAt: startsAt.toISOString(), recipientMode, alreadySent })
+  return { inspectionId: String(inspection.id), recipientMode, alreadySent }
 }
 
 export async function completeContractSaleInspection(actor: ContractProductActor, input: Record<string, unknown>) {

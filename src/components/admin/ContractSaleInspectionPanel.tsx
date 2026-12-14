@@ -7,11 +7,12 @@ import ActionToast, { type ActionToastTone } from '@/components/ActionToast'
 import { createRichEmailContent } from '@/lib/richEmailContent'
 import { INSPECTION_EMAIL_MERGE_FIELDS } from '@/lib/emailMergeFields'
 import type { ContractProduct } from '@/lib/contractProducts'
-import type { ContractSale, ContractSaleInspectionTemplate } from '@/lib/contractSales'
+import type { ContractSale, ContractSaleInspectionTemplate, InspectionRecipientMode } from '@/lib/contractSales'
 import type { ContractSaleChecklistData } from '@/lib/contractSaleChecklistPdf'
 
 type EmailDraft = { subject: string; bodyText: string; bodyHtml: string; bodyDocument?: Record<string, unknown> | null }
 type Preview = { to: string; from: string; subject: string; html: string; bodyText: string; bodyHtml: string; fingerprint: string }
+type ConfirmationPreview = { recipientMode: InspectionRecipientMode; client: Preview | null; cleaner: Preview; fingerprint: string }
 
 function today() {
   const date = new Date()
@@ -71,7 +72,8 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
   const [appointment, setAppointment] = useState({ date: savedParts?.date ?? '', time: savedParts?.time ?? '10:00', durationMinutes: String(sale.inspection?.durationMinutes ?? 60), location: sale.inspection?.location || sale.siteAddress, notes: sale.inspection?.notes ?? '' })
   const [drafts, setDrafts] = useState(() => templateDrafts(template))
   const [availabilityPreview, setAvailabilityPreview] = useState<Preview | null>(null)
-  const [confirmationPreview, setConfirmationPreview] = useState<{ client: Preview; cleaner: Preview; fingerprint: string } | null>(null)
+  const [recipientMode, setRecipientMode] = useState<InspectionRecipientMode>(sale.inspection?.recipientMode ?? 'both')
+  const [confirmationPreview, setConfirmationPreview] = useState<ConfirmationPreview | null>(null)
   const [availabilityRequestId, setAvailabilityRequestId] = useState(() => crypto.randomUUID())
   const [confirmationRequestIds, setConfirmationRequestIds] = useState(() => ({ client: crypto.randomUUID(), cleaner: crypto.randomUUID() }))
   const [checklist, setChecklist] = useState<ContractSaleChecklistData>(() => sale.checklist?.data ?? defaultChecklist(sale, product))
@@ -92,12 +94,19 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
     setChecklist(sale.checklist?.data ?? defaultChecklist(sale, product))
   }, [sale, product, template])
 
+  useEffect(() => {
+    setRecipientMode(sale.inspection?.recipientMode ?? 'both')
+    setConfirmationRequestIds({ client: crypto.randomUUID(), cleaner: crypto.randomUUID() })
+  }, [sale.id, sale.inspection?.recipientMode])
+
+  const cleanerOnly = recipientMode === 'cleaner_only'
+  const recipients: Array<'client' | 'cleaner'> = cleanerOnly ? ['cleaner'] : ['client', 'cleaner']
   const primaryInvoice = sale.invoices.find((invoice) => invoice.invoiceType === 'sale' && invoice.status !== 'void')
     ?? sale.invoices.find((invoice) => invoice.invoiceType === 'deposit' && invoice.status !== 'void')
   const depositConfirmed = Boolean(primaryInvoice && (primaryInvoice.invoiceType === 'sale'
     ? primaryInvoice.paidCents >= primaryInvoice.depositRequiredIncGstCents : primaryInvoice.status === 'paid'))
   const agreementSigned = sale.agreement?.status === 'signed'
-  const canSchedule = depositConfirmed && agreementSigned
+  const canSchedule = depositConfirmed && agreementSigned && sale.status !== 'cancelled' && sale.inspection?.status !== 'completed'
 
   function appointmentChanged(next: typeof appointment) { setAppointment(next); setConfirmationPreview(null) }
   function draftChanged(kind: keyof typeof drafts, value: EmailDraft) {
@@ -133,17 +142,35 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
     } catch (error) { showMessage(error instanceof Error ? error.message : 'Unable to send the availability request.', 'error') }
   }
 
+  function confirmationPayload() {
+    return { recipientMode, ...emailPayload('cleaner'), ...(cleanerOnly ? {} : emailPayload('client')) }
+  }
+
   async function previewConfirmations() {
+    setConfirmationPreview(null)
     try {
-      setConfirmationPreview(await post('inspection-confirmations.preview', { ...appointment, ...emailPayload('client'), ...emailPayload('cleaner') }))
+      const preview: ConfirmationPreview = await post('inspection-confirmations.preview', confirmationPayload())
+      if (preview.recipientMode !== recipientMode || !preview.cleaner || !preview.fingerprint || (cleanerOnly ? preview.client !== null : !preview.client)) {
+        throw new Error('The preview did not match your chosen recipients. Refresh and try again.')
+      }
+      setConfirmationPreview(preview)
     } catch (error) { showMessage(error instanceof Error ? error.message : 'Unable to preview the confirmation emails.', 'error') }
   }
 
   async function schedule() {
-    if (!confirmationPreview) return
+    if (!confirmationPreview || confirmationPreview.recipientMode !== recipientMode || busy || !canSchedule) return
     try {
-      await post('inspection.schedule', { ...appointment, ...emailPayload('client'), ...emailPayload('cleaner'), previewFingerprint: confirmationPreview.fingerprint, clientRequestId: confirmationRequestIds.client, cleanerRequestId: confirmationRequestIds.cleaner })
-      showMessage('Inspection scheduled. Separate client and cleaner confirmations were sent, and the staff calendar was updated or supplied with an email fallback.')
+      const result = await post('inspection.schedule', {
+        ...confirmationPayload(), previewFingerprint: confirmationPreview.fingerprint,
+        ...(cleanerOnly ? {} : { clientRequestId: confirmationRequestIds.client }),
+        cleanerRequestId: confirmationRequestIds.cleaner,
+      })
+      const delivery = recipients.map((kind) => {
+        const name = kind === 'client' ? 'Client' : 'Cleaner'
+        return result.alreadySent?.includes(kind) ? `${name} already invited for this time.` : `${name} invitation sent.`
+      })
+      if (cleanerOnly) delivery.push('No client email or SMS was sent.')
+      showMessage(`Inspection scheduled. ${delivery.join(' ')}`)
       setConfirmationPreview(null); setConfirmationRequestIds({ client: crypto.randomUUID(), cleaner: crypto.randomUUID() })
       window.dispatchEvent(new Event('secure-cleaning:sale-alerts-changed')); await onRefresh()
     } catch (error) { showMessage(error instanceof Error ? error.message : 'Unable to schedule the inspection.', 'error') }
@@ -189,7 +216,7 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
     ['keysItemsHandedOver','Keys / items handed over','textarea'], ['notes','Additional notes','textarea'],
   ] as const, [])
 
-  return <div className="space-y-5">
+  return <div className="space-y-5 [&_.node-container]:!max-w-full [&_.ProseMirror]:[overflow-wrap:anywhere]">
     <ActionToast message={message} tone={messageTone} onDismiss={() => setMessage('')} />
     <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
       <h3 className="text-lg font-bold">1. Ask the client for availability</h3>
@@ -202,20 +229,71 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
     <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
       <h3 className="text-lg font-bold">2. Confirm the appointment</h3>
       <p className="mt-1 text-sm text-gray-600">The chosen time overrides normal appointment availability. A known conflict may be reviewed, but does not prevent an owner or assigned agent from scheduling.</p>
-      <div className="mt-4 grid gap-4 md:grid-cols-2">
+      <fieldset disabled={Boolean(busy)} className="mt-4 grid min-w-0 gap-4 md:grid-cols-2">
         <label className="text-sm font-medium">Date<input type="date" value={appointment.date} onChange={(event) => appointmentChanged({ ...appointment, date: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
         <label className="text-sm font-medium">Time<input type="time" value={appointment.time} onChange={(event) => appointmentChanged({ ...appointment, time: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
         <label className="text-sm font-medium">Duration minutes<input type="number" min="15" max="480" value={appointment.durationMinutes} onChange={(event) => appointmentChanged({ ...appointment, durationMinutes: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
         <label className="text-sm font-medium">Location<input value={appointment.location} onChange={(event) => appointmentChanged({ ...appointment, location: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
         <label className="text-sm font-medium md:col-span-2">Internal inspection notes<textarea rows={3} value={appointment.notes} onChange={(event) => appointmentChanged({ ...appointment, notes: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /></label>
+      </fieldset>
+      {!agreementSigned || !depositConfirmed ? <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Before confirmations can be sent: {agreementSigned ? '' : 'upload the signed agreement'}{!agreementSigned && !depositConfirmed ? ' and ' : ''}{depositConfirmed ? '' : 'confirm the cleared deposit'}.</p> : null}
+      <fieldset disabled={Boolean(busy)} className="mt-5 min-w-0 rounded-xl border border-teal-200 bg-teal-50 p-4">
+        <legend className="px-1 text-sm font-bold">Send induction invitation to</legend>
+        <div className="flex flex-wrap gap-x-6 gap-y-2">
+          {(['both', 'cleaner_only'] as const).map((mode) => (
+            <label key={mode} className="flex cursor-pointer items-center gap-2 py-1 text-sm font-semibold">
+              <input type="radio" name="induction-recipients" className="h-4 w-4 accent-teal-700" checked={recipientMode === mode}
+                onChange={() => { setRecipientMode(mode); setConfirmationPreview(null) }} />
+              {mode === 'both' ? 'Client and cleaner' : 'Cleaner only'}
+            </label>
+          ))}
+        </div>
+        <p className="mt-2 text-sm text-teal-900" aria-live="polite">
+          {cleanerOnly ? 'The client will receive no email, calendar invitation or SMS.' : 'The client and cleaner each receive a separate email and calendar invitation.'}
+          {' '}You still receive a staff copy for your calendar.
+        </p>
+      </fieldset>
+      <fieldset disabled={Boolean(busy)} className={`mt-5 grid min-w-0 gap-5 ${cleanerOnly ? '' : 'xl:grid-cols-2'}`}>
+        {recipients.map((kind) => (
+          <div key={kind} className="min-w-0 rounded-xl border border-gray-200 p-4">
+            <h4 className="font-bold capitalize">{kind} confirmation</h4>
+            <label className="mt-3 block text-sm font-medium">Subject
+              <input value={drafts[kind].subject} onChange={(event) => draftChanged(kind, { ...drafts[kind], subject: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+            </label>
+            <div className="mt-3">
+              <RichEmailEditor label={`${kind === 'client' ? 'Client' : 'Cleaner'} message`}
+                value={createRichEmailContent({ text: drafts[kind].bodyText, html: drafts[kind].bodyHtml, document: drafts[kind].bodyDocument })}
+                resetKey={`inspection-${kind}-${sale.id}-${template.updatedAt}`}
+                mergeFields={INSPECTION_EMAIL_MERGE_FIELDS} disabled={Boolean(busy)} minHeight={220}
+                onChange={(value) => draftChanged(kind, { ...drafts[kind], bodyText: value.text, bodyHtml: value.html, bodyDocument: value.document })} />
+            </div>
+          </div>
+        ))}
+      </fieldset>
+      <div className="mt-4 flex flex-wrap gap-3">
+        <button type="button" onClick={() => void previewConfirmations()} disabled={Boolean(busy) || !appointment.date || !appointment.time || !appointment.location} className="rounded-lg bg-gray-900 px-4 py-2 font-semibold text-white disabled:opacity-50">
+          {cleanerOnly ? 'Preview cleaner confirmation' : 'Preview both confirmations'}
+        </button>
+        <button type="button" onClick={() => void schedule()} disabled={Boolean(busy) || !canSchedule || confirmationPreview?.recipientMode !== recipientMode} className="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50">
+          {busy === 'inspection.schedule' ? 'Scheduling...' : cleanerOnly ? 'Schedule & send to cleaner only' : <>Schedule &amp; send separate invites</>}
+        </button>
       </div>
-      {!canSchedule ? <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Before confirmations can be sent: {agreementSigned ? '' : 'upload the signed agreement'}{!agreementSigned && !depositConfirmed ? ' and ' : ''}{depositConfirmed ? '' : 'confirm the cleared deposit'}.</p> : null}
-      <div className="mt-5 grid gap-5 xl:grid-cols-2">
-        {(['client','cleaner'] as const).map((kind) => <div key={kind} className="rounded-xl border border-gray-200 p-4"><h4 className="font-bold capitalize">{kind} confirmation</h4><label className="mt-3 block text-sm font-medium">Subject<input value={drafts[kind].subject} onChange={(event) => draftChanged(kind, { ...drafts[kind], subject: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" /></label><div className="mt-3"><RichEmailEditor label={`${kind === 'client' ? 'Client' : 'Cleaner'} message`} value={createRichEmailContent({ text: drafts[kind].bodyText, html: drafts[kind].bodyHtml, document: drafts[kind].bodyDocument })} resetKey={`inspection-${kind}-${sale.id}-${template.updatedAt}`} mergeFields={INSPECTION_EMAIL_MERGE_FIELDS} disabled={Boolean(busy)} minHeight={220} onChange={(value) => draftChanged(kind, { ...drafts[kind], bodyText: value.text, bodyHtml: value.html, bodyDocument: value.document })} /></div></div>)}
-      </div>
-      <div className="mt-4 flex flex-wrap gap-3"><button type="button" onClick={() => void previewConfirmations()} disabled={Boolean(busy) || !appointment.date || !appointment.time || !appointment.location} className="rounded-lg bg-gray-900 px-4 py-2 font-semibold text-white disabled:opacity-50">Preview both confirmations</button><button type="button" onClick={() => void schedule()} disabled={Boolean(busy) || !canSchedule || !confirmationPreview} className="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50">Schedule &amp; send separate invites</button></div>
-      {confirmationPreview ? <div className="mt-5 grid gap-5 xl:grid-cols-2">{(['client','cleaner'] as const).map((kind) => <div key={kind} className="overflow-hidden rounded-xl border border-teal-200"><div className="bg-teal-50 p-3 text-sm"><strong className="capitalize">{kind}</strong><br />To: {confirmationPreview[kind].to}<br />Subject: {confirmationPreview[kind].subject}</div><iframe title={`${kind} inspection email preview`} sandbox="" srcDoc={confirmationPreview[kind].html} className="h-96 w-full bg-white" /></div>)}</div> : null}
-      {sale.inspection ? <div className="mt-5 rounded-xl bg-gray-50 p-4 text-sm"><strong>Scheduled:</strong> {new Intl.DateTimeFormat('en-AU', { dateStyle: 'medium', timeStyle: 'short', timeZone: sale.inspection.timeZone }).format(new Date(sale.inspection.startsAt))}<br /><strong>Email invitations:</strong> {sale.inspection.inviteStatus}<br /><strong>Sender calendar:</strong> {calendarDeliveryLabel(sale.inspection.calendarStatus)}{sale.inspection.calendarError ? ` - ${sale.inspection.calendarError}` : ''}</div> : null}
+      {confirmationPreview ? <div className={`mt-5 grid gap-5 ${cleanerOnly ? '' : 'xl:grid-cols-2'}`}>
+        {recipients.map((kind) => {
+          const preview = confirmationPreview[kind]
+          return preview ? <div key={kind} className="min-w-0 overflow-hidden rounded-xl border border-teal-200">
+            <div className="break-words bg-teal-50 p-3 text-sm">
+              <strong className="capitalize">{kind}</strong><br />To: {preview.to}<br />Subject: {preview.subject}
+            </div>
+            <iframe title={`${kind} inspection email preview`} sandbox="" srcDoc={preview.html} className="h-96 w-full bg-white" />
+          </div> : null
+        })}
+      </div> : null}
+      {sale.inspection ? <div className="mt-5 rounded-xl bg-gray-50 p-4 text-sm">
+        <strong>Scheduled:</strong> {new Intl.DateTimeFormat('en-AU', { dateStyle: 'medium', timeStyle: 'short', timeZone: sale.inspection.timeZone }).format(new Date(sale.inspection.startsAt))}
+        <br /><strong>Latest invitation request:</strong> {sale.inspection.recipientMode === 'cleaner_only' ? 'Cleaner only' : 'Client and cleaner'} · {sale.inspection.inviteStatus}
+        <br /><strong>Sender calendar:</strong> {calendarDeliveryLabel(sale.inspection.calendarStatus)}{sale.inspection.calendarError ? ` - ${sale.inspection.calendarError}` : ''}
+      </div> : null}
     </section>
 
     <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">

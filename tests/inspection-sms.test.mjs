@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { inductionFixture, bothRequest, cleanerRequest, staff } from './fixtures/induction.mjs'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import ts from 'typescript'
@@ -47,20 +48,138 @@ test('partner SMS follows accepted confirmation only; pending, declined and prev
   }
  }
 })
-function saleFixture(failRecipient){
- const receipts=[],sends=[]
- const data={contract_sale_invoices:[{id:'invoice',invoice_type:'sale',deposit_required_inc_gst_cents:50000}],contract_sale_inspections:null,contract_sale_payment_allocations:[{amount_cents:50000}],contract_sale_agreements:{id:'agreement'}}
- const db={from(table){let mutation='';const q=new Proxy({},{get(_,name){if(name==='then')return resolve=>resolve({data:mutation==='upsert'?{id:'inspection'}:mutation==='update'||mutation==='insert'?null:data[table],error:null});return()=>{if(['update','upsert','insert'].includes(name))mutation=name;return q}}});return q}}
- const all=file('src/lib/contractSales.ts'),start=all.indexOf('export async function scheduleContractSaleInspection('),end=all.indexOf('export async function completeContractSaleInspection(',start)
- class Rejected extends Error{}
- const globals={getAuthorizedSale:async()=>({id:'sale',sale_code:'PS-1'}),getAdminSupabase:()=>db,CONTRACT_SALE_DEPOSIT_INC_GST_CENTS:50000,ContractProductError:Error,assertDate:v=>v,clean:(v)=>String(v??''),normalizeInvoiceEmail:v=>v,loadSaleContext:async()=>({client:{email:'client@example.test',phone:'0412345678',contact_name:'Client'},cleaner:{email:'cleaner@example.test',phone:'0499999999',contact_name:'Cleaner',business_name:'Cleaner'},product:{state:'NSW'},site:{site_name:'Example'}}),inspectionTimeZone:()=> 'Australia/Sydney',getDateTimeInTimeZone:()=>new Date('2099-01-01T00:00Z'),previewContractSaleInspectionConfirmations:async()=>({fingerprint:'preview',client:{subject:'Client',html:'Client',bodyText:'Client'},cleaner:{subject:'Cleaner',html:'Cleaner',bodyText:'Cleaner'}}),parseInspectionEmailDraft:()=>({bodyDocument:null}),inspectionIcs:()=> 'ICS',getAvailabilityConfig:async()=>({}),getAvailabilityAssignee:()=>({}),getAvailabilityCalendarFeedKey:()=> 'fixture-feed',upsertContractSaleInspectionEvent:async()=>({status:'sent'}),escapeHtml:v=>String(v??''),EmailProviderRejectedError:Rejected,recordInspectionEmailSms:async x=>receipts.push(x),writeAuditLogStrict:async()=>{},actorAudit:()=>({}),sendEmailOrThrow:async p=>{sends.push(p);if(p.to===failRecipient)throw new Rejected('Rejected');return{id:'accepted-'+sends.length}}}
- const mod=compile(all.slice(start,end),{},globals)
- return{mod,receipts,sends}
+function calendarText(email) {
+  return Buffer.from(email.attachments[0].content, 'base64').toString('utf8').replaceAll('\r\n ', '')
 }
-test('purchasing-cleaner inspection sends SMS only for the accepted CLIENT invitation, never cleaner or staff',async()=>{
- const actor={id:'staff',email:'agent@example.test',displayName:'Agent'},request={saleId:'sale',date:'2099-01-01',time:'10:00',durationMinutes:60,location:'Example',previewFingerprint:'preview',clientRequestId:'11111111-1111-4111-8111-111111111111',cleanerRequestId:'22222222-2222-4222-8222-222222222222'}
- for(const rejected of [undefined,'client@example.test','cleaner@example.test']){const f=saleFixture(rejected);await f.mod.scheduleContractSaleInspection(actor,request).catch(e=>{if(!rejected)throw e});assert.equal(f.receipts.length,rejected==='client@example.test'?0:1);if(f.receipts.length){assert.equal(f.receipts[0].phone,'0412345678');assert.equal(f.receipts[0].entityType,'sale_inspection');assert.equal(f.receipts[0].providerMessageId,'accepted-1')}}
+
+test('purchasing-cleaner inspection sends SMS only for the accepted CLIENT invitation, never cleaner or staff', async () => {
+  for (const rejected of [undefined, 'client@example.test', 'cleaner@example.test']) {
+    const f = inductionFixture(rejected)
+    const legacy = { ...bothRequest, recipientMode: undefined }
+    assert.equal((await f.preview(legacy)).fingerprint, (await f.preview(bothRequest)).fingerprint)
+    if (rejected) await assert.rejects(f.run(legacy), /rejected/)
+    else await f.run(legacy)
+    assert.deepEqual(f.sends.map(x => x.to), ['client@example.test', 'cleaner@example.test', 'agent@example.test'])
+    assert.equal(f.receipts.length, rejected === 'client@example.test' ? 0 : 1)
+    if (f.receipts.length) {
+      assert.equal(f.receipts[0].phone, '0412345678')
+      assert.equal(f.receipts[0].entityType, 'sale_inspection')
+      assert.equal(f.receipts[0].providerMessageId, 'accepted-1')
+    }
+    for (const email of f.sends.slice(0, 2)) assert.doesNotMatch(calendarText(email), /Private notes/)
+  }
 })
+
+test('cleaner-only induction previews and sends only the cleaner invitation plus a private staff calendar copy', async () => {
+  const f = inductionFixture()
+  const preview = await f.preview(cleanerRequest)
+  assert.equal(preview.client, null)
+  assert.equal(preview.recipientMode, 'cleaner_only')
+  assert.equal(preview.cleaner.to, 'cleaner@example.test')
+  assert.equal(f.sends.length + f.writes.length + f.events.length + f.receipts.length, 0)
+  const result = await f.schedule({ ...cleanerRequest, previewFingerprint: preview.fingerprint })
+  assert.equal(result.recipientMode, 'cleaner_only')
+  assert.deepEqual(f.sends.map(x => x.to), ['cleaner@example.test', 'agent@example.test'])
+  assert.equal(f.sends[0].html, preview.cleaner.html)
+  assert.equal(f.receipts.length, 0)
+  assert.deepEqual(f.history.map(x => x.message_type), ['cleaner_confirmation'])
+  assert.equal(f.history[0].request_id, cleanerRequest.cleanerRequestId)
+  assert.equal(f.data.contract_sale_inspections.client_subject_snapshot, null)
+  assert.equal(f.data.contract_sale_inspections.invite_status, 'sent')
+  assert.equal(f.data.contract_product_sales.status, 'inspection_scheduled')
+  assert.equal(f.audit[0][3].recipientMode, 'cleaner_only')
+  assert.equal(f.events.length, 1)
+  assert.equal(f.events[0].calendarId, 'staff-calendar')
+  assert.equal(f.events[0].attendees, undefined)
+  assert.match(f.events[0].description, /Private notes/)
+  assert.match(calendarText(f.sends[1]), /Private notes/)
+  assert.match(calendarText(f.sends[0]), /BEGIN:VEVENT[\s\S]*Hi Casey/)
+  assert.doesNotMatch(calendarText(f.sends[0]), /Private notes|ATTENDEE|client@example.test/)
+  for (const email of f.sends) assert.ok(!email.cc && !email.bcc)
+})
+
+test('unselected client fields are ignored, including an absent client email and a stray client draft', async () => {
+  const f = inductionFixture()
+  f.data.clients.email = ''
+  await assert.rejects(f.preview(bothRequest), /Client email/)
+  await f.run({ ...bothRequest, recipientMode: 'cleaner_only', clientBodyText: '', clientRequestId: 'invalid' })
+  assert.equal(f.receipts.length, 0)
+  assert.deepEqual(f.history.map(x => x.recipient_email_snapshot), ['cleaner@example.test'])
+})
+
+test('switching audience or changing addresses, appointment or wording requires a matching fresh preview', async () => {
+  const f = inductionFixture()
+  const both = await f.preview(bothRequest)
+  const only = await f.preview(cleanerRequest)
+  assert.notEqual(both.fingerprint, only.fingerprint)
+  await assert.rejects(f.schedule({ ...bothRequest, previewFingerprint: only.fingerprint }), /Preview/)
+  await assert.rejects(f.schedule({ ...cleanerRequest, previewFingerprint: both.fingerprint }), /Preview/)
+  for (const change of [{ time: '11:00' }, { cleanerSubject: 'Different' }, { cleanerRequestId: '' }]) {
+    await assert.rejects(f.schedule({ ...cleanerRequest, ...change, previewFingerprint: only.fingerprint }), /preview/i)
+  }
+  for (const recipientMode of [null, 'client', '', false, ['cleaner_only']]) {
+    await assert.rejects(f.schedule({ ...bothRequest, recipientMode, previewFingerprint: both.fingerprint }), /Select who/)
+  }
+  for (const email of [' Cleaner@EXAMPLE.test ', 'agent@example.test']) {
+    f.data.clients.email = email
+    await assert.rejects(f.schedule({ ...cleanerRequest, previewFingerprint: only.fingerprint }), /shares/)
+  }
+  f.data.clients.email = 'client@example.test'
+  f.data.cleaners.email = staff.email
+  await assert.rejects(f.preview(cleanerRequest), /private staff copy/)
+  f.data.cleaners.email = 'another@example.test'
+  await assert.rejects(f.schedule({ ...cleanerRequest, previewFingerprint: only.fingerprint }), /Preview/)
+  assert.equal(f.sends.length + f.writes.length + f.events.length + f.receipts.length, 0)
+})
+
+test('cleaner-only still enforces regional access, cancellation, deposit, signed agreement and inspection status', async () => {
+  const f = inductionFixture()
+  const request = { ...cleanerRequest, previewFingerprint: (await f.preview(cleanerRequest)).fingerprint }
+  for (const actor of [{ ...staff, productState: 'VIC' }, { ...staff, role: 'viewer' }]) {
+    await assert.rejects(f.preview(request, actor), /not found/)
+    await assert.rejects(f.schedule(request, actor), /not found/)
+  }
+  f.data.contract_sale_inspections = { status: 'completed' }
+  await assert.rejects(f.schedule(request), /completed/)
+  f.data.contract_sale_agreements = null
+  await assert.rejects(f.schedule(request), /signed agreement/)
+  f.data.contract_sale_payment_allocations = []
+  await assert.rejects(f.schedule(request), /deposit/)
+  f.data.contract_product_sales.status = 'cancelled'
+  await assert.rejects(f.schedule(request), /cancelled/)
+  assert.equal(f.sends.length + f.writes.length + f.events.length + f.receipts.length, 0)
+})
+
+test('same slot and mailbox use matching provider keys across modes, with different keys for a new time', async () => {
+  const both = inductionFixture(), only = inductionFixture()
+  await both.run(bothRequest)
+  await only.run(cleanerRequest)
+  assert.equal(new Set(both.deliveryKeys).size, 3)
+  assert.deepEqual(both.deliveryKeys.slice(1), only.deliveryKeys)
+  await only.run({ ...cleanerRequest, time: '12:00' })
+  assert.equal(new Set(only.deliveryKeys).size, 4)
+  for (const key of only.deliveryKeys) assert.match(key, /^induction-[0-9a-f]{64}$/)
+})
+
+test('same-time retries skip accepted invitations and never retry the client in cleaner-only mode', async () => {
+  const f = inductionFixture()
+  await f.run(cleanerRequest)
+  const saved = f.data.contract_sale_inspections
+  saved.starts_at = saved.starts_at.replace('.000Z', '+00:00')
+  const result = await f.run(cleanerRequest)
+  assert.deepEqual(Array.from(result.alreadySent), ['cleaner', 'staff'])
+  assert.equal(f.sends.length, 2)
+  await f.run(bothRequest)
+  assert.deepEqual(f.sends.map(x => x.to), ['cleaner@example.test', 'agent@example.test', 'client@example.test'])
+  assert.equal(f.receipts.length, 1)
+  const failure = inductionFixture('client@example.test')
+  await assert.rejects(failure.run(bothRequest), /rejected/)
+  await failure.run(cleanerRequest)
+  assert.equal(failure.sends.length, 3)
+  assert.equal(failure.data.contract_sale_inspections.provider_message_ids.find(x => x.recipient === 'client').status, 'failed')
+  assert.equal(failure.receipts.length, 0)
+})
+
 test('confirmation SMS wording fits the configured two-segment limit and includes opt-out wording',()=>{
  const sql=file('supabase/migrations/20261117030329_inspection_sms_confirmations_only.sql')
  const messages=[...sql.matchAll(/'Secure Cleaning: (.*?)'/g)].length // SQL escaped apostrophes need explicit extraction below.
