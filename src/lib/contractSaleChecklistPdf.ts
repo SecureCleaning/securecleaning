@@ -33,6 +33,8 @@ export type ContractSaleChecklistData = {
   hazards: string
   equipment: string
   keysItemsHandedOver: string
+  scopeReviewed: string
+  clientInstructions: string
   notes: string
 }
 
@@ -79,11 +81,21 @@ function formatDate(value: string) {
   return new Intl.DateTimeFormat('en-AU', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(date)
 }
 
-function canvas() {
+// The built-in PDF fonts use WinAnsi. Keep accented names and punctuation in
+// the typed copy, with no control characters or unescaped PDF delimiters.
+function completedText(value: string) {
+  const punctuation: Record<string, string> = {
+    '‘': '\x91', '’': '\x92', '“': '\x93', '”': '\x94', '•': '\x95', '–': '\x96', '—': '\x97', '…': '\x85',
+  }
+  return value.normalize('NFC').replace(/[^\x20-\x7e\xa0-\xff]/g, ch => punctuation[ch] ?? '?')
+    .replace(/[\\()]/g, '\\$&')
+}
+
+function canvas(completed = false) {
   const commands: string[] = []
   return {
     text(value: string, x: number, y: number, size = 8, bold = false, colour = NAVY) {
-      commands.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${colour} rg 1 0 0 1 ${x} ${y} Tm (${escapePdf(value)}) Tj ET`)
+      commands.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${colour} rg 1 0 0 1 ${x} ${y} Tm (${completed ? completedText(value) : escapePdf(value)}) Tj ET`)
     },
     line(x1: number, y1: number, x2: number, y2: number, colour = BORDER, width = 0.7) {
       commands.push(`${colour} RG ${width} w ${x1} ${y1} m ${x2} ${y2} l S`)
@@ -159,7 +171,7 @@ function checklistPageContent(input: { saleCode: string; productCode: string; ch
       ['Consumables', data.consumables], ['Water access', data.waterAccess],
       ['Rubbish / recycling', data.rubbishDisposal], ['Cleaner communication book', data.cleanerBook],
       ['Hazards', data.hazards], ['Equipment', data.equipment],
-      ['Scope reviewed with cleaner', ''], ['Client special instructions', ''],
+      ['Scope reviewed with cleaner', data.scopeReviewed], ['Client special instructions', data.clientInstructions],
     ],
   ] as const
   operational.forEach((column, columnIndex) => {
@@ -183,12 +195,12 @@ function checklistPageContent(input: { saleCode: string; productCode: string; ch
 
 type ScopeLine = { text: string; bold?: boolean; indent?: number; colour?: string; section?: boolean; keepWithNext?: boolean }
 
-function wrapScopeText(value: string, maxWidth = 510) {
+function wrapScopeText(value: string, maxWidth = 510, normalise = true) {
   const lines: string[] = []
   const width = (text: string) => [...text].reduce((sum, char) => sum + (char === 'W' || char === '@' ? 10 : /[Mm]/.test(char) ? 9 : /[A-Zw]/.test(char) ? 8 : 6), 0)
   let current = ''
   // Split long words as well as lines; never truncate saved scope text.
-  for (const word of ascii(value).split(' ')) {
+  for (const word of (normalise ? ascii(value) : value).split(' ')) {
     if (current && width(`${current} ${word}`) > maxWidth) { lines.push(current); current = '' }
     for (const char of word) {
       if (width(current + char) > maxWidth) { lines.push(current); current = '' }
@@ -198,6 +210,81 @@ function wrapScopeText(value: string, maxWidth = 510) {
   }
   if (current.trim()) lines.push(current.trim())
   return lines
+}
+
+function fullLines(value: string, width: number) {
+  return value.trim().split(/\r\n?|\n/).flatMap(line =>
+    line.trim() ? wrapScopeText(line.trim().replace(/\s+/g, ' '), width, false) : [''])
+}
+
+// The paper worksheet reserves space for handwriting. The emailed version
+// expands each populated answer and repeats its label across page breaks.
+function completedPages(data: ContractSaleChecklistData, includeSecurity: boolean, newPage: () => Canvas) {
+  type Field = [label: string, value: string]
+  const groups: [string, Field[]][] = [
+    ['Site and schedule', [
+      ['Site', data.siteName], ['Address', data.siteAddress], ['Inspection date', formatDate(data.inspectionDate)],
+      ['Commencement date', formatDate(data.commencementDate)], ['Cleaning days', data.cleaningDays],
+      ['Cleaning time', data.cleaningTime], ['Frequency', data.frequency], ['Initial / spring clean', data.initialClean],
+    ]],
+    ['Contacts', [
+      ['Client', [data.clientBusiness, data.clientContact].filter(Boolean).join(' - ')],
+      ['Client contact', [data.clientPhone, data.clientEmail].filter(Boolean).join(' | ')],
+      ['Cleaner', [data.cleanerBusiness, data.cleanerContact].filter(Boolean).join(' - ')],
+      ['Cleaner contact', [data.cleanerPhone, data.cleanerEmail].filter(Boolean).join(' | ')],
+    ]],
+    ['Site access and safety', [
+      ['Access hours', data.accessHours], ['Access instructions', data.accessInstructions],
+      ['Induction requirements', data.inductionRequirements], ['Hazards', data.hazards],
+      ['Alarm / security', includeSecurity ? data.alarmSecurity : ''], ['Keyholder details', includeSecurity ? data.keyholderDetails : ''],
+      ['Keys / items handed over', data.keysItemsHandedOver], ['Light switches / shutdown', data.lightSwitches],
+    ]],
+    ['Cleaning instructions', [
+      ['Cleaner storage', data.cleanerStorage], ['Consumables', data.consumables], ['Water access', data.waterAccess],
+      ['Rubbish / recycling', data.rubbishDisposal], ['Cleaner communication book', data.cleanerBook],
+      ['Equipment', data.equipment], ['Scope reviewed with cleaner', data.scopeReviewed],
+      ['Client special instructions', data.clientInstructions],
+    ]],
+    ['Additional notes', [['Notes', data.notes]]],
+  ]
+  const pages: Canvas[] = []
+  let c = canvas(true)
+  let y = 0
+  for (const [title, fields] of groups) {
+    let needsHeading = true
+    for (const [label, value] of fields) {
+      if (!value?.trim()) continue
+      const notes = title === 'Additional notes'
+      const lines = fullLines(value, notes ? 510 : 357)
+      let offset = 0
+      while (offset < lines.length) {
+        const minRoom = Math.min(6, lines.length - offset) * 14 + 10 + (needsHeading ? 24 : 0)
+        if (y - minRoom < 62) {
+          c = newPage()
+          pages.push(c)
+          y = 757
+          needsHeading = true
+        }
+        if (needsHeading) {
+          sectionBar(c, offset ? `${title} (continued)` : title, y - 12)
+          y -= 24
+          needsHeading = false
+        }
+        const count = Math.min(lines.length - offset, Math.floor((y - 72) / 14))
+        const height = count * 14 + 10
+        if (!notes) {
+          c.fill(32, y - height, 150, height, LIGHT)
+          c.text(label, 40, y - 15, 9, true, GREEN)
+        }
+        for (let i = 0; i < count; i++) c.text(lines[offset + i], notes ? 40 : 191, y - 15 - 14 * i, 10)
+        offset += count
+        y -= height
+        c.line(32, y, 563, y)
+      }
+    }
+    y -= 12
+  }
+  return pages
 }
 
 function scopeSectionLines(label: string): ScopeLine[] {
@@ -232,7 +319,7 @@ function scopeBlocks(scope: CleanerScopeSnapshotV1) {
     `Frequency: ${scope.frequency || 'To be confirmed'} | Floors: ${scope.floors || '-'} | Floor area: ${scope.floorArea || '-'} sqm`,
     scope.summary ? `Summary: ${scope.summary}` : '',
     scope.selectedOptions.length ? `Selected services: ${scope.selectedOptions.join(', ')}` : '',
-  ].filter(Boolean).flatMap((value) => fitLines(value, 92, 4).map((text) => ({ text })))
+  ].filter(Boolean).flatMap((value) => fullLines(value, 510).map((text) => ({ text })))
   blocks.push([{ text: 'SITE SCOPE OVERVIEW', bold: true, colour: GREEN }, ...overview])
   let headings: ScopeLine[] = []
   for (const entry of cleanerScopeEntries(scope)) {
@@ -244,10 +331,11 @@ function scopeBlocks(scope: CleanerScopeSnapshotV1) {
     const metrics = [`Qty ${room.quantity}`]
     if (room.size > 0) metrics.push(`${room.size} sqm each`)
     if (room.floor > 0) metrics.push(`Floor ${room.floor}`)
-    const block: ScopeLine[] = [...headings, { text: `${roomIndex + 1}. ${room.label} - ${metrics.join(' | ')}`, bold: true, colour: GREEN, keepWithNext: headings.length > 0 }]
-    if (room.description) block.push(...fitLines(room.description, 88, 3).map((text) => ({ text, indent: 8 })))
-    room.tasks.forEach((task) => block.push(...fitLines(`- ${taskText(task)}`, 86, 3).map((text) => ({ text, indent: 12 }))))
-    ;(room.selectedOptions ?? []).forEach((option) => block.push(...fitLines(`- ${option}`, 86, 2).map((text) => ({ text, indent: 12 }))))
+    const block: ScopeLine[] = [...headings, ...fullLines(`${roomIndex + 1}. ${room.label} - ${metrics.join(' | ')}`, 505)
+      .map(text => ({ text, bold: true, colour: GREEN, keepWithNext: true }))]
+    if (room.description) block.push(...fullLines(room.description, 500).map((text) => ({ text, indent: 8 })))
+    room.tasks.forEach((task) => block.push(...fullLines(`- ${taskText(task)}`, 496).map((text) => ({ text, indent: 12 }))))
+    ;(room.selectedOptions ?? []).forEach((option) => block.push(...fullLines(`- ${option}`, 496).map((text) => ({ text, indent: 12 }))))
     blocks.push(block)
     headings = []
   }
@@ -276,7 +364,7 @@ function paginateScope(scope: CleanerScopeSnapshotV1) {
 }
 
 function scopePageContent(input: { saleCode: string; productCode: string; lines: ScopeLine[]; page: number; pageCount: number }) {
-  const c = canvas()
+  const c = canvas(true)
   header(c, 'SCOPE OF WORKS', input.saleCode, input.productCode, true, `${input.page} / ${input.pageCount}`)
   let y = 754
   for (const line of input.lines) {
@@ -317,8 +405,22 @@ export function buildContractSaleChecklistPdf(input: {
   checklist: ContractSaleChecklistData
   includeScope?: boolean
   scope?: CleanerScopeSnapshotV1 | null
+  completed?: { includeSecurity: boolean }
 }) {
-  const contents = [checklistPageContent({ saleCode: input.saleCode, productCode: input.productCode, checklist: input.checklist, scopeAttached: Boolean(input.includeScope && input.scope) })]
+  const scopeAttached = Boolean(input.includeScope && input.scope)
+  const contents = input.completed
+    ? completedPages(input.checklist, input.completed.includeSecurity, () => {
+      const page = canvas(true)
+      header(page, 'SITE CHECKLIST', input.saleCode, input.productCode, scopeAttached)
+      page.text(scopeAttached ? 'Completed copy  |  Scope of works attached' : 'Completed copy', 32, 789, 9, false, '1 1 1')
+      return page
+    }).map((page, index, pages) => {
+      page.line(32, 50, 563, 50)
+      page.text('Secure Cleaning - confidential site information', 32, 34, 8, false, MUTED)
+      page.text(`Checklist page ${index + 1} of ${pages.length}`, 465, 34, 8, false, MUTED)
+      return page.output()
+    })
+    : [checklistPageContent({ saleCode: input.saleCode, productCode: input.productCode, checklist: input.checklist, scopeAttached })]
   if (input.includeScope && input.scope) {
     const pages = paginateScope(input.scope)
     contents.push(...pages.map((lines, index) => scopePageContent({ saleCode: input.saleCode, productCode: input.productCode, lines, page: index + 1, pageCount: pages.length })))

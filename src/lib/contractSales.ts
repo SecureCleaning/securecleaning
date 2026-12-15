@@ -156,6 +156,7 @@ export type ContractSale = {
   }
   checklist: null | {
     id: string
+    updatedAt: string
     status: string
     data: ContractSaleChecklistData
     uploads: Array<{ id: string; fileName: string; mimeType: string; uploadedAt: string }>
@@ -451,10 +452,10 @@ const CHECKLIST_KEYS: Array<keyof ContractSaleChecklistData> = [
   'cleaningDays', 'cleaningTime', 'frequency', 'scopeSummary', 'initialClean', 'accessHours',
   'accessInstructions', 'inductionRequirements', 'alarmSecurity', 'keyholderDetails', 'lightSwitches',
   'cleanerStorage', 'consumables', 'waterAccess', 'rubbishDisposal', 'cleanerBook', 'hazards', 'equipment',
-  'keysItemsHandedOver', 'notes',
+  'keysItemsHandedOver', 'scopeReviewed', 'clientInstructions', 'notes',
 ]
 
-function parseChecklist(value: unknown): ContractSaleChecklistData {
+export function parseChecklist(value: unknown): ContractSaleChecklistData {
   const source = value && typeof value === 'object' ? value as Record<string, unknown> : {}
   return Object.fromEntries(CHECKLIST_KEYS.map((key) => [key, clean(source[key], key === 'scopeSummary' || key === 'notes' ? 5000 : 2000)])) as ContractSaleChecklistData
 }
@@ -556,7 +557,7 @@ export async function getContractSaleWorkspace(actor: ContractProductActor) {
     saleIds.length ? db.from('contract_sale_client_service_agreements').select('id, sale_id, version, status, content_snapshot, details_snapshot, signed_at, signed_file_name').in('sale_id', saleIds).order('version', { ascending: false }) : Promise.resolve({ data: [], error: null }),
     saleIds.length ? db.from('contract_sale_payment_plans').select('id, sale_id, version, status, terms_snapshot, opening_paid_cents').in('sale_id', saleIds).order('version', { ascending: false }) : Promise.resolve({ data: [], error: null }),
     saleIds.length ? db.from('admin_audit_log').select('id, entity_ref, action, details, created_at').eq('entity_type', 'contract_sale').in('entity_ref', saleIds).order('created_at', { ascending: false }).limit(500) : Promise.resolve({ data: [], error: null }),
-    saleIds.length ? db.from('contract_sale_site_checklists').select('id, sale_id, status, checklist_data').in('sale_id', saleIds) : Promise.resolve({ data: [], error: null }),
+    saleIds.length ? db.from('contract_sale_site_checklists').select('id, sale_id, status, checklist_data, updated_at').in('sale_id', saleIds) : Promise.resolve({ data: [], error: null }),
     saleIds.length ? db.from('contract_sale_checklist_uploads').select('id, sale_id, checklist_id, file_name, mime_type, uploaded_at').in('sale_id', saleIds).order('uploaded_at', { ascending: false }) : Promise.resolve({ data: [], error: null }),
     getCommissionReviewRows(saleIds),
   ])
@@ -662,7 +663,7 @@ export async function getContractSaleWorkspace(actor: ContractProductActor) {
         calendarStatus: String(row.calendar_status ?? 'email_fallback'), calendarError: String(row.calendar_error ?? ''), notes: String(row.notes ?? ''),
       } : null })(),
       checklist: (() => { const row = (checklistsResult.data ?? []).find((item) => String(item.sale_id) === String(sale.id)); return row ? {
-        id: String(row.id), status: String(row.status), data: parseChecklist(row.checklist_data),
+        id: String(row.id), updatedAt: String(row.updated_at), status: String(row.status), data: parseChecklist(row.checklist_data),
         uploads: (checklistUploadsResult.data ?? []).filter((item) => String(item.sale_id) === String(sale.id)).map((item) => ({ id: String(item.id), fileName: String(item.file_name), mimeType: String(item.mime_type), uploadedAt: String(item.uploaded_at) })),
       } : null })(),
       agreementHistory: (agreementsResult.data ?? []).filter(row => String(row.sale_id) === String(sale.id)).map(row => ({ id: String(row.id), version: Number(row.version), status: String(row.status), signedFileName: typeof row.signed_file_name === 'string' ? row.signed_file_name : null })),
@@ -1458,11 +1459,22 @@ export async function saveContractSaleChecklist(actor: ContractProductActor, inp
   const sale = await getAuthorizedSale(actor, clean(input.saleId, 100))
   if (sale.status === 'cancelled') throw new ContractProductError('A cancelled product sale cannot update its checklist.', 409)
   const checklist = parseChecklist(input.checklist)
+  const submitted = input.checklist as Partial<ContractSaleChecklistData> | undefined
+  if (CHECKLIST_KEYS.some(key => key !== 'scopeSummary' && typeof submitted?.[key] === 'string' && submitted[key].trim() !== checklist[key])) {
+    throw new ContractProductError('A checklist answer is too long. Use up to 2,000 characters per field and 5,000 for additional notes.')
+  }
   if (!checklist.siteAddress || !checklist.clientContact || !checklist.cleanerContact) throw new ContractProductError('The checklist needs the site, client and cleaner details.')
   const db = getAdminSupabase()
-  const { data: existing, error: readError } = await db.from('contract_sale_site_checklists').select('id,status,prepared_by_staff_id').eq('sale_id', sale.id).maybeSingle()
+  const { data: existing, error: readError } = await db.from('contract_sale_site_checklists').select('id,status,prepared_by_staff_id,checklist_data').eq('sale_id', sale.id).maybeSingle()
   if (readError) throw readError
   if (existing?.status === 'uploaded') throw new ContractProductError('The completed checklist copy is already archived and cannot be replaced.', 409)
+  // Older open tabs do not know about the two fields previously available only on paper.
+  if (existing) {
+    const previous = parseChecklist(existing.checklist_data)
+    for (const key of ['scopeReviewed', 'clientInstructions'] as const) {
+      if (submitted?.[key] === undefined) checklist[key] = previous[key]
+    }
+  }
   const { data, error } = await db.from('contract_sale_site_checklists').upsert({
     ...(existing ? { id: existing.id } : {}), sale_id: sale.id, checklist_data: checklist,
     status: existing?.status === 'handed_over' ? 'handed_over' : 'draft', prepared_by_staff_id: existing?.prepared_by_staff_id ?? actor.id,

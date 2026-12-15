@@ -9,8 +9,7 @@ import { buildCleanerScopePdf } from '@/lib/contractSaleChecklistPdf'
 import { cleanerScopeEmailDraft } from '@/lib/cleanerScopeEmailTemplate'
 import { loadCleanerScopeEmailTemplate, parseCleanerScopeMessage } from '@/lib/cleanerScopeEmailTemplateServer'
 import { richEmailFingerprint } from '@/lib/richEmailServer'
-import { EmailProviderRejectedError, sendEmailOrThrow } from '@/lib/email'
-import { writeAuditLogStrict } from '@/lib/auditLog'
+import { deliverCleanerSalePdf } from '@/lib/contractSaleCleanerPdfDelivery'
 
 export async function contractSaleScopeEmail(actor: ContractProductActor, input: Record<string, unknown>) {
   const saleId = typeof input.saleId === 'string' ? input.saleId : ''
@@ -40,31 +39,8 @@ export async function contractSaleScopeEmail(actor: ContractProductActor, input:
   if (input.action === 'scope-email.preview') return { to, from, replyTo, subject, html, fingerprint, attachment }
   if (input.action !== 'scope-email.send') throw new ContractProductError('Select a valid cleaner scope email action.')
   if (input.fingerprint !== fingerprint) throw new ContractProductError('The scope, recipient or email changed. Preview it again before sending.', 409)
-  if (typeof input.requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input.requestId)) throw new ContractProductError('Preview the scope email again before sending.')
-  const { data: existing, error: lookupError } = await db.from('contract_sale_followups').select('status, fingerprint').eq('id', input.requestId).eq('sale_id', saleId).maybeSingle()
-  if (lookupError) throw lookupError
-  if (existing) {
-    if (existing.status === 'sent' && existing.fingerprint === fingerprint) return { sent: true }
-    throw new ContractProductError('This send was already attempted. Check Follow Up history before sending again.', 409)
-  }
-  // Shared unresolved-send index prevents concurrent/uncertain sends to this cleaner audience.
-  const { error: claimError } = await db.from('contract_sale_followups').insert({ id: input.requestId, sale_id: saleId, audience: 'cleaner', recipient: to, subject, html, fingerprint, sender_name: actor.displayName, sent_by_staff_id: actor.id, status: 'pending', attachments: [attachment] })
-  if (claimError) {
-    if (claimError.code === '23505') throw new ContractProductError('An email is already pending or has an uncertain outcome. Check Follow Up history before sending again.', 409)
-    throw claimError
-  }
-  let status = 'unknown'
-  let providerId: string | null = null
-  try {
-    await writeAuditLogStrict('contract_sale', saleId, 'contract_sale.cleaner_scope_email.requested', { actorId: actor.id, followupId: input.requestId, productId: sale.product_id, pdfHash, attachmentName: attachment.filename })
-    const result = await sendEmailOrThrow({ from, to, replyTo, subject, html, attachments: [attachment] }, { idempotencyKey: `cleaner-scope-${input.requestId}` }) as { id?: string } | null
-    providerId = result?.id ?? null
-    status = providerId ? 'sent' : 'unknown'
-  } catch (sendError) {
-    status = sendError instanceof EmailProviderRejectedError ? 'failed' : 'unknown'
-  }
-  const { error: updateError } = await db.from('contract_sale_followups').update({ status, provider_message_id: providerId }).eq('id', input.requestId)
-  if (updateError || status === 'unknown') throw new ContractProductError('Delivery is uncertain. Check provider activity before sending again.', 502)
-  if (status === 'failed') throw new ContractProductError('The provider rejected the email. Check the cleaner email address before trying again.', 502)
-  return { sent: true }
+  return deliverCleanerSalePdf(actor, {
+    kind: 'scope', saleId, productId: String(sale.product_id), requestId: input.requestId,
+    to, replyTo, subject, html, from, attachment, pdfHash, fingerprint,
+  })
 }

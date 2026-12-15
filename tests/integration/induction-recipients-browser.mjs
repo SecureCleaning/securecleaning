@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url'
 import postcss from 'postcss'
 import tailwindcss from 'tailwindcss'
 import { inductionFixture, owner, staff } from '../fixtures/induction.mjs'
+import { checklistFixture, draft, saleId } from '../fixtures/checklist-email.mjs'
 
 const { build } = await import(pathToFileURL(process.env.ESBUILD_MODULE).href)
 const { chromium } = await import(pathToFileURL(process.env.PLAYWRIGHT_MODULE).href)
@@ -24,7 +25,7 @@ const output = await build({
     }))
   } }],
 })
-const css = (await postcss([tailwindcss({ content: ['src/components/admin/{ContractSaleInspectionPanel,RichEmailEditor,EmailMergeFieldPicker}.tsx', 'src/components/ActionToast.tsx'] })])
+const css = (await postcss([tailwindcss({ content: ['src/components/admin/{ContractSaleInspectionPanel,ContractSaleChecklistEmail,RichEmailEditor,EmailMergeFieldPicker}.tsx', 'src/components/ActionToast.tsx'] })])
   .process('@tailwind base;@tailwind components;@tailwind utilities;', { from: undefined })).css
 const html = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
   ${output.outputFiles.find(x => x.path.endsWith('.css'))?.text || ''}</style></head>
@@ -33,6 +34,7 @@ const browser = await chromium.launch({ headless: true, executablePath: process.
 try {
   for (const width of [1360, 390]) {
     let f = inductionFixture(), actor = staff
+    const cf = checklistFixture()
     const errors = [], requests = []
     const page = await browser.newPage({ viewport: { width, height: 1000 } })
     page.setDefaultTimeout(9000)
@@ -43,6 +45,8 @@ try {
       if (request.url() !== 'https://induction.test/api/admin/contract-sales') return route.abort()
       const body = request.postDataJSON()
       requests.push(body)
+      if (body.action === 'inspection-checklist.save') return route.fulfill({ json: { result: await cf.sales.saveContractSaleChecklist(actor, body) } })
+      if (body.action.startsWith('checklist-email.')) return route.fulfill({ json: { result: await cf.request(body, actor) } })
       if (body.action === 'inspection-confirmations.preview') return route.fulfill({ json: { result: await f.preview(body, actor) } })
       assert.equal(body.action, 'inspection.schedule')
       return route.fulfill({ json: { result: await f.schedule(body, actor) } })
@@ -165,6 +169,64 @@ try {
     assert.equal(f.audit.at(-1)[3].adminOverride, true)
     assert.deepEqual(errors, [])
     console.log(`${width}px passed. Standard and early invitations reached the simulated cleaner and staff only. No client SMS.`)
+    const showChecklist = async () => {
+      const saved = cf.data.contract_sale_site_checklists
+      const record = { ...earlySale, id: saleId, checklist: {
+        id: saved.id, updatedAt: saved.updated_at, data: saved.checklist_data, status: 'draft', uploads: [],
+      } }
+      await page.evaluate(s => { window.refreshed = false; window.showPanel(s, 'owner') }, record)
+    }
+    await showChecklist()
+    const checklist = page.locator('section').filter({ hasText: '3. New site checklist' })
+    const notes = checklist.getByRole('textbox', { name: /Additional notes/ })
+    const review = checklist.getByRole('button', { name: 'Email checklist to cleaner' })
+    await checklist.getByRole('link', { name: 'Print checklist PDF' }).waitFor()
+    assert.equal(await notes.inputValue(), draft.notes)
+    const transcribed = 'Empty the bins before mopping.\nUse the rear entrance.'
+    await notes.fill(transcribed)
+    assert.ok(await review.isDisabled())
+    assert.equal(await checklist.getByRole('link', { name: 'Print checklist PDF' }).count(), 0)
+    await checklist.getByLabel(/Attach the full scope/).check()
+    await checklist.getByRole('button', { name: 'Save checklist' }).click()
+    await page.waitForFunction(() => window.refreshed)
+    assert.equal(cf.data.contract_sale_site_checklists.checklist_data.notes, transcribed)
+    await showChecklist()
+    await checklist.getByRole('link', { name: 'Print checklist PDF' }).waitFor()
+    assert.ok(!await checklist.getByLabel(/Include alarm/).isChecked())
+    assert.ok(await checklist.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+    await review.click()
+    const dialog = page.getByRole('dialog')
+    const sendPdf = dialog.getByRole('button', { name: 'Send PDF to cleaner' })
+    await dialog.locator('iframe[title="Completed checklist PDF"]').waitFor()
+    assert.match(await dialog.innerText(), /cleaner@example\.test/)
+    assert.match(await dialog.innerText(), /Full scope attached/)
+    assert.match(await dialog.getByRole('link').getAttribute('href'), /^blob:/)
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+    await dialog.getByRole('button', { name: 'Email message' }).click()
+    await dialog.frameLocator('iframe[title="Checklist email message"]').getByText('Hi Casey,', { exact: true }).waitFor()
+    await dialog.screenshot({ path: `/tmp/sc-checklist-review-${width}.png` })
+    await dialog.getByRole('button', { name: 'Back to edit' }).click()
+    assert.equal(cf.sends.length, 0)
+    await review.click()
+    await sendPdf.click()
+    await checklist.getByText(/Checklist emailed to cleaner@example.test/).waitFor()
+    assert.deepEqual(cf.sends.map(x => x.to), [draft.cleanerEmail])
+    const printed = Buffer.from(cf.sends[0].attachments[0].content, 'base64').toString('latin1')
+    assert.match(printed, /Use the rear entrance/)
+    assert.match(printed, /Clean the front doors/)
+    assert.ok(!printed.includes(draft.alarmSecurity))
+    await review.click()
+    await dialog.getByText(/already emailed/).waitFor()
+    assert.ok(await sendPdf.isDisabled())
+    await dialog.getByRole('checkbox').check()
+    assert.ok(await sendPdf.isEnabled())
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    assert.equal(cf.sends.length, 1)
+    assert.equal(cf.receipts.length, 0)
+    assert.equal(cf.events.length, 0)
+    assert.deepEqual(errors, [])
+    console.log(`${width}px passed. Checklist transcription, save, scope, review, simulated delivery and resend guard.`)
     await page.close()
   }
 } finally { await browser.close() }

@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import RichEmailEditor from '@/components/admin/RichEmailComposer'
 import EmailPreviewModal from '@/components/admin/EmailPreviewModal'
+import ContractSaleChecklistEmail from '@/components/admin/ContractSaleChecklistEmail'
 import ActionToast, { type ActionToastTone } from '@/components/ActionToast'
 import { createRichEmailContent } from '@/lib/richEmailContent'
 import { INSPECTION_EMAIL_MERGE_FIELDS } from '@/lib/emailMergeFields'
@@ -41,7 +42,7 @@ function defaultChecklist(sale: ContractSale, product: ContractProduct | null): 
     frequency: product?.frequency ?? '', scopeSummary: scopeSummary(product), initialClean: '', accessHours: '',
     accessInstructions: sale.siteAccessNotes, inductionRequirements: sale.siteInductionNotes, alarmSecurity: sale.siteAlarmNotes,
     keyholderDetails: [sale.siteKeyholderName, sale.siteKeyholderPhone].filter(Boolean).join(' - '), lightSwitches: '', cleanerStorage: '',
-    consumables: '', waterAccess: '', rubbishDisposal: '', cleanerBook: '', hazards: '', equipment: '', keysItemsHandedOver: '', notes: '',
+    consumables: '', waterAccess: '', rubbishDisposal: '', cleanerBook: '', hazards: '', equipment: '', keysItemsHandedOver: '', scopeReviewed: '', clientInstructions: '', notes: '',
   }
 }
 
@@ -79,6 +80,11 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
   const [confirmationRequestIds, setConfirmationRequestIds] = useState(() => ({ client: crypto.randomUUID(), cleaner: crypto.randomUUID() }))
   const [checklist, setChecklist] = useState<ContractSaleChecklistData>(() => sale.checklist?.data ?? defaultChecklist(sale, product))
   const [includeScope, setIncludeScope] = useState(false)
+  const [includeSecurity, setIncludeSecurity] = useState(false)
+  const archived = sale.checklist?.status === 'uploaded'
+  const saved = sale.checklist?.data
+  const needsSave = !saved || (Object.keys(checklist) as Array<keyof ContractSaleChecklistData>).some(key => checklist[key] !== saved[key])
+  const hasSecurity = Boolean(checklist.alarmSecurity || checklist.keyholderDetails)
   const [busy, setBusy] = useState('')
   const [message, setMessage] = useState('')
   const [messageTone, setMessageTone] = useState<ActionToastTone>('success')
@@ -94,7 +100,10 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
     setDrafts(templateDrafts(template)); setAvailabilityPreview(null); setConfirmationPreview(null)
     setOverrideChecked(false)
     setChecklist(sale.checklist?.data ?? defaultChecklist(sale, product))
+    setIncludeSecurity(false)
   }, [sale, product, template])
+
+  useEffect(() => { setIncludeScope(false) }, [sale.id])
 
   useEffect(() => {
     setRecipientMode(sale.inspection?.recipientMode ?? 'both')
@@ -227,7 +236,8 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
     ['inductionRequirements','Induction requirements','textarea'], ['alarmSecurity','Alarm / security','textarea'], ['keyholderDetails','Keyholder details','textarea'],
     ['lightSwitches','Light switches / shutdown','textarea'], ['cleanerStorage','Cleaner storage','textarea'], ['consumables','Consumables','textarea'], ['waterAccess','Water access','textarea'],
     ['rubbishDisposal','Rubbish / recycling','textarea'], ['cleanerBook','Cleaner communication book','textarea'], ['hazards','Hazards','textarea'], ['equipment','Equipment','textarea'],
-    ['keysItemsHandedOver','Keys / items handed over','textarea'], ['notes','Additional notes','textarea'],
+    ['keysItemsHandedOver','Keys / items handed over','textarea'], ['scopeReviewed','Scope reviewed with cleaner','textarea'],
+    ['clientInstructions','Client special instructions','textarea'], ['notes','Additional notes','textarea'],
   ] as const, [])
 
   return <div className="space-y-5 [&_.node-container]:!max-w-full [&_.ProseMirror]:[overflow-wrap:anywhere]">
@@ -326,11 +336,48 @@ export default function ContractSaleInspectionPanel({ sale, product, template, a
     </section>
 
     <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
-      <h3 className="text-lg font-bold">3. New site checklist</h3><p className="mt-1 text-sm text-gray-600">Review the pre-filled details, save, then print the condensed one-page A4 checklist. The full scope can be attached as following pages when required.</p>
-      <div className="mt-4 grid gap-4 md:grid-cols-2">{checklistFields.map(([key,label,kind]) => <label key={key} className={`text-sm font-medium ${kind === 'textarea' ? 'md:col-span-2' : ''}`}>{label}{kind === 'textarea' ? <textarea rows={key === 'notes' ? 5 : 3} value={checklist[key]} onChange={(event) => setChecklist({ ...checklist, [key]: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" /> : <input type={kind === 'date' ? 'date' : 'text'} value={checklist[key]} onChange={(event) => setChecklist({ ...checklist, [key]: event.target.value })} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5" />}</label>)}</div>
-      <label className="mt-4 flex items-start gap-3 rounded-xl border border-teal-200 bg-teal-50 p-4 text-sm text-teal-950"><input type="checkbox" checked={includeScope} onChange={(event) => setIncludeScope(event.target.checked)} className="mt-0.5 h-4 w-4" /><span><strong>Attach the full scope of works</strong><br />When selected, the one-page checklist prints first and the detailed room scope follows on separate pages.</span></label>
-      <div className="mt-4 flex flex-wrap gap-3"><button type="button" onClick={() => void saveChecklist()} disabled={Boolean(busy)} className="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50">Save checklist</button>{sale.checklist ? <a href={`/api/admin/contract-sales/checklists?saleId=${sale.id}&preview=1${includeScope ? '&includeScope=1' : ''}`} target="_blank" rel="noopener noreferrer" className="rounded-lg border border-gray-300 px-4 py-2 font-semibold">Print checklist PDF</a> : <span className="self-center text-sm text-gray-500">Save before printing.</span>}</div>
-      {sale.handoverAt ? <div className="mt-5 rounded-xl border border-green-200 bg-green-50 p-4"><h4 className="font-bold text-green-900">Completed checklist copy</h4><p className="mt-1 text-sm text-green-800">Upload a photo, PNG or PDF after handover. Files remain private against this product sale.</p><label className="mt-3 inline-flex cursor-pointer rounded-lg bg-green-700 px-4 py-2 font-semibold text-white">Upload completed checklist<input type="file" accept="application/pdf,image/jpeg,image/png" className="sr-only" onChange={(event) => void uploadChecklist(event.target.files?.[0] ?? null)} /></label>{sale.checklist?.uploads.map((upload) => <a key={upload.id} href={`/api/admin/contract-sales/checklists?saleId=${sale.id}&uploadId=${upload.id}&preview=1`} target="_blank" rel="noopener noreferrer" className="ml-3 inline-flex rounded-lg border border-green-300 bg-white px-3 py-2 text-sm font-semibold text-green-800">View {upload.fileName}</a>)}</div> : <p className="mt-4 rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm text-gray-600">The completed checklist upload becomes available after operational handover.</p>}
+      <h3 className="text-lg font-bold">3. New site checklist</h3>
+      <p className="mt-1 text-sm text-gray-600">Save and print the one-page worksheet for your visit. Afterwards, type your handwritten answers here, save again and preview the completed PDF for the cleaner.</p>
+      <fieldset disabled={Boolean(busy) || archived || sale.status === 'cancelled'} className="mt-4 grid min-w-0 gap-4 md:grid-cols-2">
+        {checklistFields.map(([key,label,kind]) => {
+          const control = {
+            value: checklist[key] ?? '',
+            onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+              setChecklist({ ...checklist, [key]: event.target.value })
+              setIncludeSecurity(false)
+            },
+            className: 'mt-1 w-full rounded-lg border border-gray-300 px-3 py-2.5',
+          }
+          return <label key={key} className={`min-w-0 text-sm font-medium ${kind === 'textarea' ? 'md:col-span-2' : ''}`}>
+            {label}
+            {kind === 'textarea' ? <textarea rows={key === 'notes' ? 5 : 3} {...control} /> : <input type={kind === 'date' ? 'date' : 'text'} {...control} />}
+          </label>
+        })}
+      </fieldset>
+      <p className="mt-2 text-sm text-gray-600">The cleaner PDF includes the client contacts, access instructions and additional notes. Keep private staff notes in Activity.</p>
+      <div className="mt-4 space-y-3 rounded-xl border border-teal-200 bg-teal-50 p-4 text-sm text-teal-950">
+        <label className="flex items-start gap-3">
+          <input type="checkbox" disabled={Boolean(busy)} checked={includeScope} onChange={(event) => setIncludeScope(event.target.checked)} className="mt-0.5 h-4 w-4 shrink-0" />
+          <span><strong>Attach the full scope of works</strong><br />Adds the room-by-room scope to the printed worksheet and the cleaner PDF.</span>
+        </label>
+        {hasSecurity ? <label className="flex items-start gap-3">
+          <input type="checkbox" disabled={Boolean(busy) || needsSave} checked={includeSecurity} onChange={event => setIncludeSecurity(event.target.checked)} className="mt-0.5 h-4 w-4 shrink-0" />
+          <span><strong>Include alarm and keyholder details in the cleaner PDF</strong><br />These two fields stay off the emailed copy unless selected. Check other fields for sensitive details before sending.</span>
+        </label> : null}
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        {!archived && sale.status !== 'cancelled' ? <button type="button" onClick={() => void saveChecklist()} disabled={Boolean(busy)} className="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50">Save checklist</button> : null}
+        {sale.checklist && !needsSave ? <a href={`/api/admin/contract-sales/checklists?saleId=${sale.id}&preview=1${includeScope ? '&includeScope=1' : ''}`} target="_blank" rel="noopener noreferrer" className="rounded-lg border border-gray-300 px-4 py-2 font-semibold">Print checklist PDF</a> : null}
+        {sale.status !== 'cancelled' ? <ContractSaleChecklistEmail
+          key={JSON.stringify([sale.id, sale.checklist?.updatedAt, needsSave, includeScope, includeSecurity])}
+          updatedAt={needsSave ? undefined : sale.checklist?.updatedAt}
+          includeScope={includeScope} includeSecurity={hasSecurity && includeSecurity}
+          busy={Boolean(busy)} post={post}
+        /> : null}
+      </div>
+      {needsSave && sale.status !== 'cancelled' ? <p className="mt-2 text-sm text-amber-900">Save your checklist before printing or emailing it.</p> : null}
+      {archived ? <p className="mt-2 text-sm text-gray-600">The archived checklist is read-only. The email uses the saved typed answers and excludes uploaded files.</p> : null}
+      {sale.handoverAt ? <div className="mt-5 rounded-xl border border-green-200 bg-green-50 p-4"><h4 className="font-bold text-green-900">Completed checklist copy</h4><p className="mt-1 text-sm text-green-800">Save all typed answers before uploading. Uploading a photo or PDF locks the typed checklist. Uploads remain private.</p><label className="mt-3 inline-flex cursor-pointer rounded-lg bg-green-700 px-4 py-2 font-semibold text-white">Upload completed checklist<input type="file" disabled={Boolean(busy) || needsSave} accept="application/pdf,image/jpeg,image/png" className="sr-only" onChange={(event) => void uploadChecklist(event.target.files?.[0] ?? null)} /></label>{sale.checklist?.uploads.map((upload) => <a key={upload.id} href={`/api/admin/contract-sales/checklists?saleId=${sale.id}&uploadId=${upload.id}&preview=1`} target="_blank" rel="noopener noreferrer" className="ml-3 inline-flex rounded-lg border border-green-300 bg-white px-3 py-2 text-sm font-semibold text-green-800">View {upload.fileName}</a>)}</div> : <p className="mt-4 rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm text-gray-600">You can email the typed checklist before handover. You can archive the handwritten copy after handover.</p>}
     </section>
 
     {sale.inspection?.status === 'scheduled' ? <button type="button" onClick={async () => { try { await post('inspection.complete', { notes: appointment.notes }); showMessage('Inspection marked complete.'); await onRefresh() } catch (error) { showMessage(error instanceof Error ? error.message : 'Unable to complete the inspection.', 'error') } }} disabled={Boolean(busy)} className="rounded-lg border border-green-600 px-4 py-2 font-semibold text-green-700 disabled:opacity-50">Mark inspection completed</button> : null}

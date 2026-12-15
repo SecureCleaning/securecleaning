@@ -79,5 +79,5 @@ export function inductionFixture(failRecipient) {
   const preview = (request, actor = staff) => mod.previewContractSaleInspectionConfirmations(actor, request)
   const schedule = (request, actor = staff) => mod.scheduleContractSaleInspection(actor, request)
   const run = async (request, actor = staff) => schedule({ ...request, previewFingerprint: (await preview(request, actor)).fingerprint }, actor)
-  return { data, sends, deliveryKeys, receipts, events, history, audit, writes, preview, schedule, run, template: mod.DEFAULT_CONTRACT_SALE_INSPECTION_TEMPLATE }
+  return { data, sends, deliveryKeys, receipts, events, history, audit, writes, preview, schedule, run, template: mod.DEFAULT_CONTRACT_SALE_INSPECTION_TEMPLATE, sales: mod, mocks }
 }

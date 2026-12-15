@@ -39,7 +39,7 @@ function highlightAppointmentDetails(html: string) {
 }
 
 export function renderContractSaleInspectionEmail(
-  kind: InspectionEmailKind,
+  kind: InspectionEmailKind | 'checklist',
   draft: { subject: string; bodyText: string; bodyHtml: string; bodyDocument: RichEmailDocument },
   values: Record<string, string>,
 ) {
@@ -64,7 +64,7 @@ export function renderContractSaleInspectionEmail(
       <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:640px;background-color:#ffffff;border:1px solid #e2e8f0;font-family:Arial,sans-serif">
         <tr><td style="padding:22px 24px;background-color:#1a2744;color:#ffffff;border-bottom:4px solid #c69b2d">
           <p style="margin:0;color:#ffffff;font-size:24px;line-height:1.25;font-weight:bold">Secure Cleaning</p>
-          <${heading} style="margin:8px 0 0;color:#bbf7d0;font-size:19px;line-height:1.4;font-weight:bold">${visitTitles[kind]}</${heading}>
+          <${heading} style="margin:8px 0 0;color:#bbf7d0;font-size:19px;line-height:1.4;font-weight:bold">${kind === 'checklist' ? 'Completed site checklist' : visitTitles[kind]}</${heading}>
         </td></tr>
         <tr><td style="padding:12px 24px 18px;color:#1f2937;font-size:16px;line-height:1.6;overflow-wrap:anywhere">
           ${bodyHtml}

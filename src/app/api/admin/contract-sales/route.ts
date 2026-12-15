@@ -35,6 +35,7 @@ import { ContractProductError } from '@/lib/contractProducts'
 
 import { manageCleanerScopeEmailTemplate } from '@/lib/cleanerScopeEmailTemplateServer'
 import { contractSaleScopeEmail } from '@/lib/contractSaleScopeEmail'
+import { contractSaleChecklistEmail } from '@/lib/contractSaleChecklistEmail'
 import { contractSaleFollowup } from '@/lib/contractSaleFollowups'
 
 export const dynamic = 'force-dynamic'
@@ -58,6 +59,11 @@ export async function POST(request: NextRequest) {
   try {
     const body = await request.json() as Record<string, unknown>
     const action = typeof body.action === 'string' ? body.action : ''
+    if (action === 'checklist-email.preview' || action === 'checklist-email.send') {
+      const limited = await rateLimit(request, { key: `contract-sale-checklist-email:${actor.id}:${action}`, limit: action === 'checklist-email.send' ? 20 : 120, windowMs: 60 * 60 * 1000 })
+      if (limited) return limited
+      return NextResponse.json({ success: true, result: await contractSaleChecklistEmail(actor, body) }, { headers: { 'Cache-Control': 'private, no-store' } })
+    }
     if (['scope-email.draft', 'scope-email.preview', 'scope-email.send', 'scope-email-template.get', 'scope-email-template.update'].includes(action)) {
       const limited = await rateLimit(request, { key: `contract-sale-scope-email:${actor.id}:${action}`, limit: action === 'scope-email.send' ? 20 : 120, windowMs: 60 * 60 * 1000 })
       if (limited) return limited

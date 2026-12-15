@@ -11,6 +11,7 @@ import { parseRichEmailContent, richEmailFingerprint } from '../src/lib/richEmai
 import { plainTextToEmailHtml } from '../src/lib/richEmailContent.ts'
 const scope = { summary:'Office cleaning', frequency:'weekly', timePreference:'after_hours', floorArea:10, floors:1,selectedOptions:[],rooms:[{label:'Office',quantity:1,size:10,floor:1,description:'Clean thoroughly',tasks:[{label:'Dust',cadence:'weekly'}],selectedOptions:['Bins - as needed']}],clientName:'SECRET CUSTOMER',siteAddress:'SECRET STREET',price:100 }
 const compiled=ts.transpileModule(readFileSync('src/lib/contractSaleScopeEmail.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText
+const deliveryCompiled=ts.transpileModule(readFileSync('src/lib/contractSaleCleanerPdfDelivery.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText
 const require=createRequire(import.meta.url)
 class ProductError extends Error {}
 class Rejected extends Error {}
@@ -37,6 +38,8 @@ function harness(options={}) {
   '@/lib/email':{EmailProviderRejectedError:Rejected,sendEmailOrThrow:async(payload,opts)=>{sends.push({payload,opts});if(options.fail==='unknown')throw new Error('timeout');if(options.fail==='rejected')throw new Rejected();return {id:'provider'}}},
   '@/lib/auditLog':{writeAuditLogStrict:async()=>{if(options.auditFails)throw new Error('audit failed')}},
  }
+ const delivery={exports:{}};new Function('require','module','exports',deliveryCompiled)(id=>modules[id]??require(id),delivery,delivery.exports)
+ modules['@/lib/contractSaleCleanerPdfDelivery']=delivery.exports
  const mod={exports:{}};new Function('require','module','exports',compiled)(id=>modules[id]??require(id),mod,mod.exports)
  return {run:input=>mod.exports.contractSaleScopeEmail({id:'staff',email:'staff@example.com',displayName:'Staff'}, {saleId:'sale',...input}),state,rows,sends,auth:()=>auth}
 }
