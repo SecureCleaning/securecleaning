@@ -111,4 +111,55 @@ await assert.rejects(db.query('SELECT revise_contract_commission($1,$2,2000,2000
 assert.equal((await db.query('SELECT win_bps FROM contract_commission_assignments WHERE sale_id=$1',[same])).rows[0].win_bps,1000)
 assert.equal((await db.query('SELECT count(*)::int n FROM contract_commission_revisions')).rows[0].n,countBefore)
 console.log('PASS: revisions preview exactly, owner-only, immutable history, replay/stale protection, paid/invoiced adjustments, zero rates, same agent, plan receipts and ACL.')
+// Verify the manual recipient change against the actual invoice and balance functions.
+await db.exec(`CREATE SCHEMA storage;
+ CREATE TABLE storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);
+ ALTER TABLE contract_product_sales ADD COLUMN commission_source_snapshot jsonb;`)
+await db.exec(readFileSync('supabase/migrations/20261030011732_commission_invoice_received.sql','utf8'))
+const lyle='5576f929-8464-49bf-8a41-1341a8b11cd6'
+const manual=id(70), referral=id(71)
+await db.query("INSERT INTO admin_staff_accounts(id,role,active) VALUES($1,'owner',true)",[lyle])
+await db.query(`INSERT INTO contract_product_sales(id,sale_code,status,created_by_staff_id,commission_source_snapshot)
+ VALUES($1,'PS-MANUAL','balance_due',$3,NULL),($2,'PS-SOURCE','draft',$3,'{"name":"Referral"}')`,[manual,referral,lyle])
+await db.query("INSERT INTO contract_sale_invoices(id,sale_id,status,total_inc_gst_cents,gst_component_cents) VALUES($1,$2,'paid',110000,10000)",[id(72),manual])
+await db.query("INSERT INTO contract_sale_payment_allocations VALUES($1,$2,$3,110000)",[manual,id(73),id(72)])
+await action(owner,'settings',{winBps:2000,saleBps:2000})
+const selection={saleId:manual,winAgentId:lyle,saleAgentId:lyle,expectedWinBps:2000,expectedSaleBps:2000}
+await assert.rejects(action(owner,'assign',selection),/active agents/)
+const existing = async () => (await db.query('SELECT * FROM contract_commission_assignments ORDER BY sale_id')).rows
+const priorAssignments = await existing()
+await db.exec(readFileSync('supabase/migrations/20261215220555_manual_owner_commission_recipient.sql','utf8'))
+assert.deepEqual(await existing(),priorAssignments)
+for (const name of ['manage_contract_commission(uuid,text,jsonb)','record_received_commission_invoice(uuid,jsonb)']) {
+  for (const role of ['anon','authenticated','service_role']) {
+    assert.equal((await db.query("SELECT has_function_privilege($1,$2,'EXECUTE') allowed",[role,name])).rows[0].allowed,role==='service_role')
+  }
+}
+await assert.rejects(action(winner,'assign',selection),/Owner access/)
+await assert.rejects(action(lyle,'assign',{...selection,saleId:referral}),/eligible commission/)
+for (const disallowed of [owner,manager,null]) {
+  await assert.rejects(action(lyle,'assign',{...selection,winAgentId:disallowed}),/eligible commission/)
+}
+await db.query('UPDATE admin_staff_accounts SET active=false WHERE id=$1',[lyle])
+await assert.rejects(action(owner,'assign',selection),/eligible commission/)
+await db.query('UPDATE admin_staff_accounts SET active=true WHERE id=$1',[lyle])
+await assert.rejects(action(lyle,'assign',{...selection,expectedSaleBps:500}),/defaults changed/)
+await db.exec('SET ROLE service_role')
+await action(lyle,'assign',{...selection,saleAgentId:seller})
+const earned = async () => (await db.query('SELECT agent_id,earned_cents::int AS earned FROM contract_commission_balances WHERE sale_id=$1 ORDER BY agent_id',[manual])).rows
+assert.deepEqual(await earned(),[{agent_id:seller,earned:20000},{agent_id:lyle,earned:20000}])
+await action(lyle,'correct',{...selection,winAgentId:winner})
+assert.deepEqual(await earned(),[{agent_id:winner,earned:20000},{agent_id:lyle,earned:20000}])
+await action(lyle,'correct',selection)
+await action(lyle,'assign',selection)
+assert.deepEqual(await earned(),[{agent_id:lyle,earned:40000}])
+const receipt={agentId:lyle,requestId:id(75),reference:'EXAMPLE',invoiceDate:'2026-12-16',amountCents:40000,allocations:[{saleId:manual,amountCents:40000}]}
+const receive=actor=>db.query('SELECT record_received_commission_invoice($1,$2::jsonb)',[actor,JSON.stringify(receipt)])
+await assert.rejects(receive(winner),/Owner access/)
+await receive(lyle)
+await receive(lyle)
+await assert.rejects(action(lyle,'correct',{...selection,saleAgentId:seller}),/cannot be corrected/)
+await action(lyle,'payout',{saleId:manual,agentId:lyle,amountCents:40000,reference:'BANK',paidOn:'2026-12-16',requestId:id(76)})
+assert.deepEqual((await db.query('SELECT claimed_cents::int,paid_cents::int FROM contract_commission_balances WHERE sale_id=$1',[manual])).rows,[{claimed_cents:40000,paid_cents:40000}])
+console.log('PASS: named owner commissioning, eligibility, ordinary locked rates, invoicing, payout, source exclusion and pre-existing assignments.')
 await db.close()

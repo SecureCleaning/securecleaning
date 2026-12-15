@@ -7,6 +7,10 @@ import { getAdminSupabase } from '@/lib/supabase'
 import { ContractProductError } from '@/lib/contractProducts'
 import type { ClientCrmActor } from '@/lib/clientCrmAuth'
 
+// The manual recipient exception follows Lyle's existing Team Access identity.
+// No other owner, regional lookup or display-name match qualifies.
+const LYLE_OWNER_ID = '5576f929-8464-49bf-8a41-1341a8b11cd6'
+
 export async function getCommissionWorkspace(actor: ClientCrmActor) {
   if (!['owner', 'agent'].includes(actor.role)) throw new ContractProductError('Owner or agent access required.', 403)
   const db = getAdminSupabase()
@@ -50,12 +54,34 @@ export async function getCommissionWorkspace(actor: ClientCrmActor) {
     if (error) throw error
     assignments.push(...(data ?? []))
   }
+  const [settings, agents, sales] = actor.role === 'owner' ? await Promise.all([
+    db.from('contract_commission_settings').select('win_bps,sale_bps').eq('id', true).single(),
+    db.from('admin_staff_accounts').select('id,display_name,role').eq('active', true)
+      .or(`role.eq.agent,and(role.eq.owner,id.eq.${LYLE_OWNER_ID})`).order('display_name'),
+    getCommissionReviewRows().then(data => ({ data, error: null })),
+  ]) : [{ data: null, error: null }, { data: [], error: null }, { data: [], error: null }]
+  for (const result of [settings, agents, sales]) if (result.error) throw result.error
+  // Enquiry-source rules stay restricted to agents.
+  const activeAgents = (agents.data ?? []).filter(person => person.role === 'agent').map(({ id, display_name }) => ({ id, display_name }))
+  const ownerAccount = agents.data?.find(person => person.role === 'owner' && person.id === LYLE_OWNER_ID)
+  const ownerRecipient = ownerAccount ? { id: String(ownerAccount.id), display_name: String(ownerAccount.display_name) } : null
+  // Unassigned sales have no balance row yet. Only the owner receives review labels.
+  const reviewRows = sales.data ?? []
+  const labelIds = Array.from(new Set([...ids, ...reviewRows.map(row => row.id)]))
+  const labels = new Map<string, { clientName: string; suburb: string }>()
   const businessBySale = new Map<string, string>()
   const sourceBySale = new Map<string, CommissionSourceSnapshot>()
-  for (let i = 0; i < ids.length; i += 100) {
-    const saleResult = await db.from('contract_product_sales').select('id,opportunity_id,commission_source_snapshot,business_name:client_snapshot->>business_name').in('id', ids.slice(i, i + 100))
+  const fields = 'id,opportunity_id,commission_source_snapshot,business_name:client_snapshot->>business_name'
+  for (let i = 0; i < labelIds.length; i += 100) {
+    const batch = labelIds.slice(i, i + 100)
+    const saleResult = actor.role === 'owner'
+      ? await db.from('contract_product_sales').select(`${fields},product_id,contact_name:client_snapshot->>contact_name,site_suburb:site_snapshot->>suburb,product_suburb:product_snapshot->>suburb`).in('id', batch)
+      : await db.from('contract_product_sales').select(fields).in('id', batch)
     if (saleResult.error) throw saleResult.error
-    const saleRows = saleResult.data ?? []
+    const saleRows: Array<{
+      id: string; opportunity_id: string; business_name: string | null; commission_source_snapshot: CommissionSourceSnapshot | null
+      product_id?: string; contact_name?: string; site_suburb?: string; product_suburb?: string
+    }> = saleResult.data ?? []
     for (const sale of saleRows) if (sale.commission_source_snapshot) sourceBySale.set(sale.id, sale.commission_source_snapshot as CommissionSourceSnapshot)
     const opportunityIds = Array.from(new Set(saleRows.filter(row => !row.business_name?.trim()).map(row => row.opportunity_id).filter(Boolean)))
     const opportunities = opportunityIds.length ? await db.from('crm_opportunities').select('id,primary_contact_id').in('id', opportunityIds) : { data: [], error: null }
@@ -65,7 +91,18 @@ export async function getCommissionWorkspace(actor: ClientCrmActor) {
     if (contacts.error) throw contacts.error
     const contactsById = new Map((contacts.data ?? []).map(row => [row.id, row.business_name]))
     const businessByOpportunity = new Map((opportunities.data ?? []).map(row => [row.id, contactsById.get(row.primary_contact_id)]))
-    for (const sale of saleRows) businessBySale.set(sale.id, sale.business_name?.trim() || businessByOpportunity.get(sale.opportunity_id)?.trim() || '')
+    const productIds = saleRows.flatMap(row => row.product_id && !row.site_suburb?.trim() && !row.product_suburb?.trim() ? [row.product_id] : [])
+    const products = productIds.length ? await db.from('contract_products').select('id,suburb').in('id', productIds) : { data: [], error: null }
+    if (products.error) throw products.error
+    const productSuburbs = new Map((products.data ?? []).map(row => [row.id, row.suburb]))
+    for (const sale of saleRows) {
+      const business = sale.business_name?.trim() || businessByOpportunity.get(sale.opportunity_id)?.trim() || ''
+      businessBySale.set(sale.id, business)
+      if (actor.role === 'owner') labels.set(sale.id, {
+        clientName: business || sale.contact_name?.trim() || '',
+        suburb: sale.site_suburb?.trim() || sale.product_suburb?.trim() || productSuburbs.get(sale.product_id)?.trim() || '',
+      })
+    }
   }
   for (const balance of balances) {
     balance.client_business = businessBySale.get(String(balance.sale_id)) || ''
@@ -75,14 +112,11 @@ export async function getCommissionWorkspace(actor: ClientCrmActor) {
     { saleId: row.sale_id, agentId: row.win_agent_id, component: sourceBySale.has(String(row.sale_id)) ? 'Source referral' : 'Site won', rateBps: row.win_bps },
     { saleId: row.sale_id, agentId: row.sale_agent_id, component: 'Sale', rateBps: row.sale_bps },
   ]).filter(row => (actor.role === 'owner' || row.agentId === actor.id) && Number(row.rateBps) !== 0)
-  const [settings, agents, sales] = actor.role === 'owner' ? await Promise.all([
-    db.from('contract_commission_settings').select('win_bps,sale_bps').eq('id', true).single(),
-    db.from('admin_staff_accounts').select('id,display_name').eq('role', 'agent').eq('active', true).order('display_name'),
-    getCommissionReviewRows().then(data => ({ data, error: null })),
-  ]) : [{ data: null, error: null }, { data: [], error: null }, { data: [], error: null }]
-  for (const result of [settings, agents, sales]) if (result.error) throw result.error
   const revisions = actor.role === 'owner' ? await read('contract_commission_revisions', 'id,sale_id,actor_id,reason,preview,created_at,actor:admin_staff_accounts(display_name)') : []
+  const reviewSales = reviewRows.map(row => ({ ...row, ...labels.get(row.id) }))
   const assignedSales = actor.role === 'owner' ? assignments.map(row => ({
+    ...labels.get(String(row.sale_id)),
+    sourceName: sourceBySale.get(String(row.sale_id))?.name,
     sale_id: String(row.sale_id),
     win_agent_id: String(row.win_agent_id),
     sale_agent_id: String(row.sale_agent_id),
@@ -92,7 +126,11 @@ export async function getCommissionWorkspace(actor: ClientCrmActor) {
     can_correct: !claims.some(claim => claim.sale_id === row.sale_id) && !payouts.some(payout => payout.sale_id === row.sale_id),
   })) : []
   const sourceRules = actor.role === 'owner' ? await getCommissionSourceRules() : []
-  return { sourceRules, receivedInvoices: receivedInvoices.map(row => ({ id: String(row.id), agent_id: String(row.agent_id), invoice_reference: String(row.invoice_reference), invoice_date: String(row.invoice_date), amount_cents: Number(row.amount_cents), created_at: String(row.created_at), hasAttachment: Boolean(row.storage_path) })), revisions, role: actor.role, balances, claims, payouts, components, assignments: assignedSales, settings: settings.data, agents: agents.data, sales: sales.data ?? [] }
+  return {
+    sourceRules, receivedInvoices: receivedInvoices.map(row => ({ id: String(row.id), agent_id: String(row.agent_id), invoice_reference: String(row.invoice_reference), invoice_date: String(row.invoice_date), amount_cents: Number(row.amount_cents), created_at: String(row.created_at), hasAttachment: Boolean(row.storage_path) })),
+    revisions, role: actor.role, balances, claims, payouts, components, assignments: assignedSales,
+    settings: settings.data, agents: activeAgents, ownerRecipient, sales: reviewSales,
+  }
 }
 
 export async function manageCommission(actor: ClientCrmActor, input: Record<string, unknown>) {
