@@ -1,9 +1,10 @@
 export const INVOICE_PAGE_SIZE = 25
-export const INVOICE_FILTERS = ['all', 'outstanding', 'issued', 'part_paid', 'paid', 'overdue', 'void'] as const
+export const INVOICE_FILTERS = ['all', 'pending', 'outstanding', 'issued', 'part_paid', 'paid', 'overdue', 'void'] as const
 export type InvoiceFilter = typeof INVOICE_FILTERS[number]
 export type InvoiceDirectoryRow = {
   id: string; saleId: string; saleCode: string; invoiceNumber: string; purchaser: string
-  status: string; issuedAt: string; dueOn: string | null; totalCents: number; paidCents: number
+  clientName: string; suburb: string; status: string; issuedAt: string; dueOn: string | null
+  totalCents: number; paidCents: number; pendingCents: number
 }
 export function parseInvoiceDirectoryQuery(params: URLSearchParams) {
   const page = Number(params.get('page') ?? '0')

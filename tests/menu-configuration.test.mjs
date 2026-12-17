@@ -208,6 +208,7 @@ test('invoice allocation pagination uses the real composite key and includes eve
     const chain=new Proxy({}, {get(_,method) {
       if(method==='then') return resolve=>{
         if(name==='contract_sale_invoices') return resolve({data:invoices,error:null})
+        if(name==='contract_sale_payments') return resolve({data:[],error:null})
         pageOrders.push([...orders])
         const sorted=[...allocations].sort((a,b)=>{
           for(const column of orders) { const difference=String(a[column]).localeCompare(String(b[column])); if(difference)return difference }
