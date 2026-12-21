@@ -15,7 +15,8 @@ async function senderFor(actor: AdminSessionIdentity, requested?: unknown) {
 }
 async function prepare(actor: AdminSessionIdentity, value: unknown) {
   const input = parseCleanerEmailInput(value)
-  const sender = await senderFor(actor, input.senderStaffId)
+  const selected = await senderFor(actor, input.senderStaffId)
+  const sender = input.ccSender === false ? { ...selected, cc: null } : selected
   const db = getAdminSupabase()
   const rows: Array<CleanerEmailRecipient & { status: string; broadcast_unsubscribe_token: string }> = []
   const blockedEmails = new Set<string>()
@@ -130,7 +131,8 @@ export async function continueCleanerEmail(actor: AdminSessionIdentity, requestI
     let providerId: string | null = null
     try {
       const response = await sendEmailOrThrow({
-        from: batch.delivery.from, to: entry.to_email, replyTo: batch.delivery.replyTo, cc: batch.delivery.cc,
+        from: batch.delivery.from, to: entry.to_email, replyTo: batch.delivery.replyTo,
+        ...(batch.delivery.cc ? { cc: batch.delivery.cc } : {}),
         subject: entry.subject, html: entry.final_html_snapshot, text: entry.final_text_snapshot, headers: entry.delivery_headers,
       }, { idempotencyKey: `cleaner-email/${entry.id}` })
       providerId = response && typeof response === 'object' && 'id' in response ? String(response.id) : null

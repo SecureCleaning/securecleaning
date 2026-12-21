@@ -133,9 +133,6 @@ const contactEntries: ContentEntryDefinition[] = [
   entry('contact.quick_link_2', 'Contact quick link 2', '📅 Book a site inspection', 'contact'),
   entry('contact.quick_link_3', 'Contact quick link 3', '❓ View frequently asked questions', 'contact'),
   entry('contact.quick_link_4', 'Contact quick link 4', '🧹 Browse our services', 'contact'),
-  entry('contact.form_title', 'Contact form heading', 'Send a Message', 'contact'),
-  entry('contact.form_note', 'Contact form note', 'Note: This form is a placeholder. For fastest response, email us directly or use the live quote tool.', 'contact'),
-  entry('contact.form_button_label', 'Contact form button label', 'Send Message (Coming Soon)', 'contact'),
   entry('contact.bottom_banner_title', 'Contact bottom banner title', 'Need an answer right now? 🤖', 'contact'),
   entry('contact.bottom_banner_body', 'Contact bottom banner body', 'Chat with Secure Bot, our AI assistant, for instant answers about services, pricing, and more — available 24/7.', 'contact'),
 ]

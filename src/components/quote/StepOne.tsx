@@ -3,6 +3,7 @@
 import Input from '@/components/ui/Input'
 import Select from '@/components/ui/Select'
 import LocalityAutocomplete from '@/components/shared/LocalityAutocomplete'
+import { publicPremisesOptions, publicServiceOptions } from '@/lib/publicServiceOptions'
 import type { QuoteInputs, City, PremisesType } from '@/lib/types'
 
 interface StepOneProps {
@@ -11,24 +12,12 @@ interface StepOneProps {
   errors: Partial<Record<keyof QuoteInputs, string>>
 }
 
-const stateOptions = [
-  { value: 'melbourne', label: 'Victoria' },
-  { value: 'sydney', label: 'New South Wales' },
-  { value: 'brisbane', label: 'Queensland (Brisbane, Gold Coast, Sunshine Coast)' },
-]
-
-const premisesOptions = [
-  { value: 'office', label: 'Office / Workplace' },
-  { value: 'medical', label: 'Medical / Healthcare' },
-  { value: 'childcare', label: 'Childcare Centre' },
-  { value: 'retail', label: 'Retail / Showroom' },
-  { value: 'gym', label: 'Gym / Fitness Studio' },
-  { value: 'function_centre', label: 'Function Centre / Venue' },
-  { value: 'sports_facility', label: 'Sports Facility / Recreation Centre' },
-  { value: 'other', label: 'Other' },
-]
-
 export default function StepOne({ data, onChange, errors }: StepOneProps) {
+  const stateOptions = [
+    ...publicServiceOptions,
+    ...(data.city === 'brisbane' ? [{ value: 'brisbane', label: 'Queensland (saved details)', disabled: true }] : []),
+  ]
+
   return (
     <div className="space-y-5">
       <div>
@@ -91,7 +80,7 @@ export default function StepOne({ data, onChange, errors }: StepOneProps) {
         />
         <Select
           label="Premises Type"
-          options={premisesOptions}
+          options={[...publicPremisesOptions]}
           placeholder="Select type…"
           value={data.premisesType ?? ''}
           onChange={(e) => onChange({ premisesType: e.target.value as PremisesType })}

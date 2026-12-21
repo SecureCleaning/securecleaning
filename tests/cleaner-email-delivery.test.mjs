@@ -33,6 +33,16 @@ test('recipient validation rejects duplicates, invalid addresses, oversized list
   }
   assert.equal(parseCleanerEmailInput({ ...draft, emails: ' CLEANER@EXAMPLE.TEST ' }).emails[0], 'cleaner@example.test')
 })
+test('only bulk email can opt out of copying the sender, without changing legacy hashes', () => {
+  for (const ccSender of [null, 0, 'false', 'other@example.test', []]) {
+    assert.throws(() => parseCleanerEmailInput({ ...draft, ccSender }), /copy the sender/)
+  }
+  assert.deepEqual(parseCleanerEmailInput({ ...draft, ccSender: false }), parseCleanerEmailInput(draft))
+  const group = { ...draft, emails: 'one@example.test,two@example.test' }
+  assert.deepEqual(parseCleanerEmailInput({ ...group, ccSender: true }), parseCleanerEmailInput(group))
+  assert.equal(parseCleanerEmailInput({ ...group, ccSender: false }).ccSender, false)
+})
+
 test('rich personalisation keeps formatting while escaping cleaner values and unsafe HTML', async () => {
   const input = parseCleanerEmailInput({ ...draft, bodyHtml: draft.bodyHtml + '<script>alert(1)</script><a href="javascript:alert(1)">bad link</a>' })
   const rendered = renderCleanerEmail(input, cleaner, sender, 'https://example.test/unsubscribe?token=one')
@@ -56,15 +66,18 @@ function backend(options = {}) {
   let entries = []
   let sent = 0
   const rpcCalls = []
+  const payloads = []
   const fetch = async (url, init = {}) => {
     const path = String(url)
     const body = init.body ? JSON.parse(init.body) : null
     const json = (value, status = 200) => new Response(JSON.stringify(value), {status,headers:{'Content-Type':'application/json'}})
     if (path.includes('api.resend.com')) {
       sent++
+      payloads.push(body)
       assert.match(new Headers(init.headers).get('Idempotency-Key'), /^cleaner-email\//)
       assert.ok(cleanerRows.some(c=>c.email===(Array.isArray(body.to) ? body.to[0] : body.to)))
-      assert.deepEqual(Array.isArray(body.cc) ? body.cc : [body.cc], [(options.expectedSender || sender).email])
+      if (options.noCopy) assert.equal('cc' in body, false)
+      else assert.deepEqual(Array.isArray(body.cc) ? body.cc : [body.cc], [(options.expectedSender || sender).email])
       assert.match(body.from, /<info@securecleaning\.com\.au>/)
       assert.ok(body.text.includes((options.expectedSender || sender).displayName))
       assert.ok(body.text.includes('securecleaning.com.au'))
@@ -82,7 +95,8 @@ function backend(options = {}) {
       const recipients = params.get('email_normalized')
       assert.equal(params.get('select'), 'id')
       assert.equal(params.get('limit'), '1')
-      assert.ok(cleanerRows.some(row => recipients === `in.(${row.email},${(options.expectedSender || sender).email})`))
+      const copy = options.noCopy ? '' : ',' + (options.expectedSender || sender).email
+      assert.ok(cleanerRows.some(row => recipients === `in.(${row.email}${copy})`))
       return json([])
     }
     if (path.includes('/cleaner_broadcast_suppressions?')) return json([])
@@ -112,7 +126,7 @@ function backend(options = {}) {
     }
     throw new Error(`Unexpected test endpoint: ${new URL(path).pathname}`)
   }
-  return {fetch,get sent(){return sent},rpcCalls}
+  return {fetch,get sent(){return sent},rpcCalls,payloads}
 }
 test('preview/send uses server-approved recipients and preview binding, with durable replay protection', async () => {
   const previous=globalThis.fetch; const mock=backend();globalThis.fetch=mock.fetch
@@ -191,6 +205,38 @@ test('large send progresses in bounded steps and resumes only queued recipients 
     assert.equal(mock.sent,61);assert.equal(last.inProgress,false)
     await continueCleanerEmail(actor,id);assert.equal(mock.sent,61)
   }finally{globalThis.fetch=previous}
+})
+
+test('bulk copy choice binds preview and replay, with no CC on resumed delivery and the same reply address', async () => {
+  const previous = globalThis.fetch
+  const mock = backend({ count: 11, noCopy: true })
+  globalThis.fetch = mock.fetch
+  try {
+    const input = { ...draft, emails: Array.from({ length: 11 }, (_, i) => 'cleaner' + i + '@example.test').join(',') }
+    const normal = await previewCleanerEmail(actor, input)
+    assert.equal(normal.cc, sender.email)
+    const off = { ...input, ccSender: false }
+    const preview = await previewCleanerEmail(actor, off)
+    assert.equal(preview.cc, null)
+    assert.equal(preview.replyTo, sender.email)
+    assert.notEqual(preview.fingerprint, normal.fingerprint)
+    const requestId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+    await assert.rejects(enqueueCleanerEmail(actor, { ...off, requestId, fingerprint: normal.fingerprint }), /Preview again/)
+    assert.equal(mock.payloads.length, 0)
+    const request = { ...off, requestId, fingerprint: preview.fingerprint }
+    const first = await deliverCleanerEmail(actor, request)
+    assert.equal(first.inProgress, true)
+    await assert.rejects(enqueueCleanerEmail(actor, { ...request, ccSender: true }), /different draft/)
+    const result = await continueCleanerEmail(actor, requestId)
+    assert.ok(result.recipients.every(row => row.delivery_outcome === 'sent'))
+    assert.equal((await enqueueCleanerEmail(actor, request)).duplicate, true)
+    assert.equal(mock.payloads.length, 11)
+    for (const payload of mock.payloads) {
+      assert.equal('cc' in payload || 'bcc' in payload, false)
+      assert.deepEqual([payload.reply_to].flat(), [sender.email])
+      assert.equal([payload.to].flat().length, 1)
+    }
+  } finally { globalThis.fetch = previous }
 })
 
 test('network owner sender choice binds preview, frozen delivery headers and permission', async () => {

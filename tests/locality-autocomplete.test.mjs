@@ -8,6 +8,7 @@ import {
   getAustralianLocalitySuggestions,
   getNominatimLocalitySuggestions,
 } from '../src/lib/australianLocalities.ts'
+import { publicServiceOptions } from '../src/lib/publicServiceOptions.ts'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 
@@ -102,8 +103,9 @@ test('customer locality forms ask for state before address and suburb search', (
 
   assert.match(bookingForm, /label="State" options=\{stateOptions\} placeholder="Select state…"/)
   assert.ok(bookingForm.indexOf('label="State"') < bookingForm.indexOf('<AddressAutocomplete'))
-  assert.match(bookingForm, /label: 'Victoria'/)
-  assert.match(bookingForm, /label: 'New South Wales'/)
+  assert.match(bookingForm, /\.\.\.publicServiceOptions/)
+  assert.match(quoteStep, /\.\.\.publicServiceOptions/)
+  assert.deepEqual(publicServiceOptions.map(option => option.value), ['melbourne', 'sydney'])
   assert.match(quoteStep, /label="State"/)
   assert.match(addressSearch, /Select a state first/)
   assert.match(localitySearch, /Select a state first/)

@@ -14,6 +14,12 @@ type LeadItem = {
   id: string
   business_name?: string | null
   email: string
+  source?: string | null
+  contact_name?: string | null
+  phone?: string | null
+  suburb?: string | null
+  postcode?: string | null
+  notes?: string | null
   follow_up_status?: string | null
   follow_up_notes?: string | null
 }
@@ -37,6 +43,7 @@ export default function CrmFollowUpPanel({
   const [leadId, setLeadId] = useState(leads[0]?.id ?? '')
   const selectedQuote = quotes.find((quote) => quote.quote_ref === quoteRef) ?? quotes[0]
   const selectedLead = leads.find((lead) => lead.id === leadId) ?? leads[0]
+  const callbackLead = selectedLead?.source === 'website_callback' ? selectedLead : null
   const [quoteStatus, setQuoteStatus] = useState(selectedQuote?.follow_up_status ?? 'new')
   const [quoteNotes, setQuoteNotes] = useState(selectedQuote?.follow_up_notes ?? '')
   const [leadStatus, setLeadStatus] = useState(selectedLead?.follow_up_status ?? 'new')
@@ -169,9 +176,26 @@ export default function CrmFollowUpPanel({
         <label className="space-y-1">
           <span className="text-sm font-medium text-gray-700">Lead</span>
           <select value={leadId} onChange={(e) => setLeadId(e.target.value)} disabled={savingTarget === 'lead'} className="w-full rounded-lg border border-gray-300 px-4 py-3 text-sm bg-white disabled:bg-gray-100 disabled:text-gray-500">
-          {leads.map((lead) => <option key={lead.id} value={lead.id}>{lead.business_name ?? lead.email}</option>)}
+          {leads.map((lead) => <option key={lead.id} value={lead.id}>{lead.source === 'website_callback'
+            ? `Website callback — ${lead.contact_name ? `${lead.contact_name} (${lead.email})` : lead.email}`
+            : lead.business_name ?? lead.email}</option>)}
           </select>
         </label>
+        {callbackLead ? <section className="space-y-3 rounded-xl border border-teal-200 bg-teal-50 p-4 text-sm text-gray-900">
+          <h3 className="font-semibold text-teal-900">Website callback request</h3>
+          <dl className="grid gap-2 sm:grid-cols-2">
+            {[
+              ['Contact', callbackLead.contact_name],
+              ['Phone', callbackLead.phone],
+              ['Email', callbackLead.email],
+              ['Location', [callbackLead.suburb, callbackLead.postcode].filter(Boolean).join(' ')],
+            ].map(([label, value]) => value ? <div key={label} className="min-w-0">
+              <dt className="font-medium text-teal-900">{label}</dt>
+              <dd className="break-words">{value}</dd>
+            </div> : null)}
+          </dl>
+          {callbackLead.notes ? <p className="whitespace-pre-line break-words border-t border-teal-200 pt-3">{callbackLead.notes}</p> : null}
+        </section> : null}
         <label className="space-y-1">
           <span className="text-sm font-medium text-gray-700">Follow-up status</span>
           <select value={leadStatus} onChange={(e) => setLeadStatus(e.target.value)} disabled={savingTarget === 'lead'} className="w-full rounded-lg border border-gray-300 px-4 py-3 text-sm bg-white disabled:bg-gray-100 disabled:text-gray-500">

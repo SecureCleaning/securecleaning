@@ -12,6 +12,7 @@ import type { BookingInputs, City, PremisesType, CleaningFrequency, TimePreferen
 import { getBookingPrefillFromQuote } from '@/lib/quoteSession'
 import { buildBookingPrefillFromQuoteInputs } from '@/lib/quoteBookingPrefill'
 import { getTomorrowDateString, parseOptionalFloorArea } from '@/lib/bookingFormPolicy'
+import { publicPremisesOptions, publicServiceOptions } from '@/lib/publicServiceOptions'
 
 const defaultAddOns: QuoteAddOns = {
   bathrooms: 0,
@@ -22,23 +23,6 @@ const defaultAddOns: QuoteAddOns = {
   highTouchDisinfection: false,
   carpetSteam: false,
 }
-
-const stateOptions = [
-  { value: 'melbourne', label: 'Victoria' },
-  { value: 'sydney', label: 'New South Wales' },
-  { value: 'brisbane', label: 'Queensland (Brisbane, Gold Coast, Sunshine Coast)' },
-]
-
-const premisesOptions = [
-  { value: 'office', label: 'Office / Workplace' },
-  { value: 'medical', label: 'Medical / Healthcare' },
-  { value: 'childcare', label: 'Childcare Centre' },
-  { value: 'retail', label: 'Retail / Showroom' },
-  { value: 'gym', label: 'Gym / Fitness Studio' },
-  { value: 'function_centre', label: 'Function Centre / Venue' },
-  { value: 'sports_facility', label: 'Sports Facility / Recreation Centre' },
-  { value: 'other', label: 'Other' },
-]
 
 const frequencyOptions = [
   { value: 'daily', label: '5 days per week' },
@@ -338,6 +322,10 @@ export default function BookingForm() {
   const frequencyLabel = frequencyOptions.find((option) => option.value === formData.frequency)?.label ?? 'Not selected'
   const timePreferenceLabel = timeOptions.find((option) => option.value === formData.timePreference)?.label ?? 'Not selected'
   const contactMeSelected = formData.preferredInspectionSlotId === 'contact_me'
+  const stateOptions = [
+    ...publicServiceOptions,
+    ...(formData.city === 'brisbane' ? [{ value: 'brisbane', label: 'Queensland (saved details)', disabled: true }] : []),
+  ]
 
   return (
     <form onSubmit={handleSubmit} className="space-y-8 max-w-2xl mx-auto">
@@ -393,7 +381,7 @@ export default function BookingForm() {
               error={errors.address}
             />
           </div>
-          <Select label="Premises Type" options={premisesOptions} placeholder="Select type…" required
+          <Select label="Premises Type" options={[...publicPremisesOptions]} placeholder="Select type…" required
             value={formData.premisesType ?? ''} onChange={(e) => update({ premisesType: e.target.value as PremisesType })} error={errors.premisesType} />
           <Input label="Floor Area (sqm)" type="number" min={1} placeholder="100"
             value={formData.floorArea ?? ''} onChange={(e) => update({ floorArea: parseOptionalFloorArea(e.target.value) })} error={errors.floorArea} />

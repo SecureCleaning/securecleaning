@@ -1,4 +1,5 @@
 import type { Metadata } from 'next'
+import Link from 'next/link'
 import QuoteForm from '@/components/quote/QuoteForm'
 import { getContentValue, getPublicContentMap } from '@/lib/content'
 
@@ -22,6 +23,13 @@ export default async function QuotePage() {
           <p className="text-lg text-gray-600 max-w-xl mx-auto">
             {getContentValue(content, 'quote.hero_subtitle', 'Takes under 2 minutes. Get an instant estimate sent to your email — no waiting for a callback.')}
           </p>
+        </div>
+
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-100 bg-teal-50 px-4 py-3 text-sm">
+          <p className="text-gray-700">Prefer to discuss your cleaning needs first?</p>
+          <Link href="/contact?from=quote#callback" className="font-semibold text-teal-800 underline underline-offset-4 hover:text-teal-950">
+            Request a callback
+          </Link>
         </div>
 
         <QuoteForm />

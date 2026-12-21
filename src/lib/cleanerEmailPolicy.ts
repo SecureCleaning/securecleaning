@@ -3,10 +3,10 @@ import { parseRichEmailContent, sanitizeRichEmailHtml } from '@/lib/richEmailSer
 import { applyEmailMergeFields, findUnsupportedEmailMergeFields } from '@/lib/emailMergeFields'
 export const CLEANER_EMAIL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export class CleanerEmailError extends Error {}
-export type CleanerEmailInput = { emails: string[]; subject: string; body: string; bodyHtml: string; bodyDocument: Record<string, unknown> | null; templateId: string | null; senderStaffId?: string }
+export type CleanerEmailInput = { emails: string[]; subject: string; body: string; bodyHtml: string; bodyDocument: Record<string, unknown> | null; templateId: string | null; senderStaffId?: string; ccSender?: boolean }
 export type CleanerEmailRecipient = { id: string; email: string; contact_name: string; first_name?: string | null; last_name?: string | null; business_name: string; city?: string | null; suburb?: string | null; state?: string | null }
 export type CleanerEmailSender = { displayName: string; jobTitle: string; phone: string; email: string }
-export type CleanerEmailPreview = { fingerprint: string; recipients: Array<{ id: string; email: string; name: string; subject: string; html: string }>; sender: CleanerEmailSender; from: string; replyTo: string; cc: string }
+export type CleanerEmailPreview = { fingerprint: string; recipients: Array<{ id: string; email: string; name: string; subject: string; html: string }>; sender: CleanerEmailSender; from: string; replyTo: string; cc: string | null }
 export type CleanerEmailResult = { recipients: Array<{ id: string; to_email: string; delivery_outcome: string; subject: string }>; duplicate: boolean; inProgress?: boolean; paused?: boolean; backgroundStatus?: string | null; deliveryMessage?: string }
 
 export function parseCleanerEmailInput(value: unknown): CleanerEmailInput {
@@ -33,7 +33,10 @@ export function parseCleanerEmailInput(value: unknown): CleanerEmailInput {
   if (unsupported.length) throw new CleanerEmailError(`Unsupported personalisation field: ${unsupported.join(', ')}`)
   const senderStaffId = typeof input.senderStaffId === 'string' ? input.senderStaffId.trim() : ''
   if (input.senderStaffId != null && (typeof input.senderStaffId !== 'string' || (senderStaffId && !CLEANER_EMAIL_UUID.test(senderStaffId)))) throw new CleanerEmailError('Select a valid sender.')
-  return { ...(senderStaffId ? { senderStaffId } : {}), emails: emails.sort(), subject, body: rich.text, bodyHtml: rich.html, bodyDocument: rich.document, templateId: templateId as string | null }
+  if (input.ccSender !== undefined && typeof input.ccSender !== 'boolean') throw new CleanerEmailError('Choose whether to copy the sender.')
+  // Omit the default to preserve older draft hashes. Single emails always copy the sender.
+  const copySetting = emails.length > 1 && input.ccSender === false ? { ccSender: false } : {}
+  return { ...copySetting, ...(senderStaffId ? { senderStaffId } : {}), emails: emails.sort(), subject, body: rich.text, bodyHtml: rich.html, bodyDocument: rich.document, templateId: templateId as string | null }
 
 }
 

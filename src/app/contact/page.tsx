@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import Link from 'next/link'
+import CallbackRequestForm from '@/components/contact/CallbackRequestForm'
 import { getContentValue, getPublicContentMap } from '@/lib/content'
 
 export const metadata: Metadata = {
@@ -12,7 +13,7 @@ export const metadata: Metadata = {
 export default async function ContactPage() {
   const content = await getPublicContentMap()
   const email = getContentValue(content, 'contact.email', 'info@securecleaning.com.au')
-  const phone = getContentValue(content, 'contact.phone', '').trim()
+  const phone = getContentValue(content, 'contact.phone', '1300 850 593').trim() || '1300 850 593'
   const serviceAreas = getContentValue(content, 'contact.service_areas', 'Melbourne & Sydney, Australia')
   const phoneHref = `tel:${phone.replace(/[^+\d]/g, '')}`
 
@@ -26,7 +27,12 @@ export default async function ContactPage() {
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:items-start">
+          <section id="callback" aria-labelledby="callback-heading" tabIndex={-1}
+            className="scroll-mt-28 rounded-2xl border border-gray-100 bg-white p-5 shadow-sm sm:p-6">
+            <CallbackRequestForm phone={phone} phoneHref={phoneHref} />
+          </section>
+
           <div className="space-y-6">
             <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-sm">
               <h2 className="text-xl font-bold mb-4" style={{ color: '#1a2744' }}>{getContentValue(content, 'contact.card_title', 'Get in Touch')}</h2>
@@ -42,18 +48,6 @@ export default async function ContactPage() {
                     <p className="text-gray-500 text-xs mt-0.5">{getContentValue(content, 'contact.email_note', 'We aim to respond within 1 business day')}</p>
                   </div>
                 </div>
-                {phone ? (
-                  <div className="flex items-start gap-4">
-                    <span className="text-2xl">📞</span>
-                    <div>
-                      <p className="font-semibold text-gray-900">{getContentValue(content, 'contact.phone_label', 'Phone')}</p>
-                      <a href={phoneHref} className="text-green-600 hover:underline text-sm">
-                        {phone}
-                      </a>
-                      <p className="text-gray-500 text-xs mt-0.5">{getContentValue(content, 'contact.phone_note', 'For urgent enquiries during business hours')}</p>
-                    </div>
-                  </div>
-                ) : null}
                 <div className="flex items-start gap-4">
                   <span className="text-2xl">📍</span>
                   <div>
@@ -77,7 +71,6 @@ export default async function ContactPage() {
               <div className="space-y-2">
                 {[
                   { href: '/quote', label: getContentValue(content, 'contact.quick_link_1', '⚡ Get a remote quote online') },
-                  { href: '/booking', label: getContentValue(content, 'contact.quick_link_2', '📅 Book a site inspection') },
                   { href: '/faq', label: getContentValue(content, 'contact.quick_link_3', '❓ View frequently asked questions') },
                   { href: '/services', label: getContentValue(content, 'contact.quick_link_4', '🧹 Browse our services') },
                 ].map((l) => (
@@ -88,40 +81,6 @@ export default async function ContactPage() {
                 ))}
               </div>
             </div>
-          </div>
-
-          <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-sm">
-            <h2 className="text-xl font-bold mb-4" style={{ color: '#1a2744' }}>{getContentValue(content, 'contact.form_title', 'Send a Message')}</h2>
-            <form className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Name</label>
-                <input type="text" placeholder="Your name"
-                  className="block w-full px-4 py-3 rounded-lg border border-gray-300 focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent text-sm" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Email</label>
-                <input type="email" placeholder="you@example.com"
-                  className="block w-full px-4 py-3 rounded-lg border border-gray-300 focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent text-sm" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Subject</label>
-                <input type="text" placeholder="How can we help?"
-                  className="block w-full px-4 py-3 rounded-lg border border-gray-300 focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent text-sm" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Message</label>
-                <textarea rows={5} placeholder="Tell us about your needs…"
-                  className="block w-full px-4 py-3 rounded-lg border border-gray-300 focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent text-sm resize-none" />
-              </div>
-              <p className="text-xs text-gray-500">
-                {getContentValue(content, 'contact.form_note', 'Note: This form is a placeholder. For fastest response, email us directly or use the live quote tool.')}
-              </p>
-              <button type="button" disabled
-                className="w-full py-3 rounded-lg font-semibold text-white opacity-50 cursor-not-allowed"
-                style={{ backgroundColor: '#22c55e' }}>
-                {getContentValue(content, 'contact.form_button_label', 'Send Message (Coming Soon)')}
-              </button>
-            </form>
           </div>
         </div>
 
