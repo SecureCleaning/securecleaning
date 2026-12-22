@@ -1,3 +1,4 @@
+import { isMachineClean, machineCleanEligible, type MachineClean } from './machineClean'
 import type { QuoteInputs, QuoteResult } from '@/lib/types'
 import type { QuoteDocumentVariant, PublicQuoteWorkflowRecord } from '@/lib/quoteWorkflowData'
 import type { QuoteCustomerJourney } from '@/lib/quoteCustomerJourney'
@@ -18,17 +19,20 @@ export type PublicQuoteDocument = {
   isFirmPrice: boolean
   inputs: PublicQuoteDisplayInputs
   result: Pick<QuoteResult, 'totalLow' | 'totalHigh' | 'carpetSteamSeparate'>
+  machineClean?: MachineClean
   includeConsumablesCatalogue: boolean
 }
 
 export function toPublicQuoteDocument(record: PublicQuoteWorkflowRecord, variant: QuoteDocumentVariant): PublicQuoteDocument {
   const source = record.inputs
+  const offer = record.firmQuoteDraft.machineClean
   return {
     quoteRef: record.quoteRef,
     validUntil: record.validUntil,
     variant,
     customerJourney: record.customerJourney,
     isFirmPrice: record.displayPrice.isFirm,
+    ...(variant === 'final' && isMachineClean(offer) && machineCleanEligible(source) ? { machineClean: offer } : {}),
     includeConsumablesCatalogue: record.firmQuoteDraft.includeConsumablesCatalogue,
     inputs: {
       businessName: source.businessName,

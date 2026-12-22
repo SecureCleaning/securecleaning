@@ -8,6 +8,7 @@ import { buildBookingInviteIcs } from './calendarInvite'
 import { getSiteUrl } from './siteUrl'
 import { isBathroomRoomScopeType, sanitizePublicRoomScope, summarizePublicRoomScope } from './publicRoomScope'
 import type { FirmQuoteDisplayPrice } from './quoteWorkflow'
+import { machineCleanDescription, type MachineClean } from './machineClean'
 import { getAvailabilityAssignee, getAvailabilityConfig } from './availability'
 import { createQuoteCapability, createQuoteBookingHandoffToken } from './quoteBookingAccess'
 import { getQuoteEmailRouting } from './quoteEmailRecipients'
@@ -294,6 +295,7 @@ export async function buildUpdatedQuoteEmail(
     message?: string
     messageHtml?: string
     includeConsumablesCatalogue?: boolean
+    machineClean?: MachineClean
   },
   documentAccessToken = '',
 ) {
@@ -348,7 +350,10 @@ export async function buildUpdatedQuoteEmail(
             <div style="color: #166534; font-size: 13px; margin-top: 6px;">Prices exclude GST · Quote reference: ${quoteRef}</div>
           </div>
 
-          <h3 style="color: #1a2744;">Service details</h3>
+          ${options?.machineClean ? `<div style="border-left: 4px solid #0b5f74; padding: 12px 16px; margin-bottom: 24px; background: #eff7f8;">
+            <h3 style="color: #083d4c; margin: 0 0 6px;">Free machine clean · $0.00</h3>
+            <p style="margin: 0; line-height: 1.6;">${escapeHtml(machineCleanDescription(options.machineClean))}</p>
+          </div>` : ''}<h3 style="color: #1a2744;">Service details</h3>
           <ul style="line-height: 1.8;">
             <li>Premises: ${escapeHtml(inputs.premisesType)}</li>
             <li>Location: ${escapeHtml(inputs.suburb)} ${escapeHtml(inputs.postcode)}, ${cityLabel}</li>

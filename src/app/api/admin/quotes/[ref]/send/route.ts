@@ -10,6 +10,7 @@ import {
   getPublicQuoteWorkflowByRef, getQuoteWorkflowByRef, recordFinalQuoteProviderAccepted, recordFinalQuoteSendFailure,
 } from '@/lib/quoteWorkflowData'
 import { getFinalQuoteReadiness } from '@/lib/quoteWorkflow'
+import { machineCleanError } from '@/lib/machineClean'
 import { getSendFailureDisposition, resolveFinalQuoteRecipient } from '@/lib/finalQuoteSendPolicy'
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -32,7 +33,10 @@ export async function POST(request: NextRequest, props: { params: Promise<{ ref:
       return NextResponse.json({ success: false, error: readiness.errors[0] ?? 'The final document is not ready.' }, { status: 409 })
     }
     const body = await request.json().catch(() => ({})) as { expectedDocumentVersion?: unknown; previewOnly?: unknown; quoteRequestConfirmed?: unknown; to?: unknown; subject?: unknown; message?: unknown; messageHtml?: unknown; messageDocument?: unknown }
-    if ((accepted || body.expectedDocumentVersion !== undefined) && body.expectedDocumentVersion !== quote.finalDocument.version) {
+    const machineClean = quote.finalDocument.firmQuoteDraft.machineClean
+    const offerError = machineCleanError(machineClean, quote.finalDocument.inputs, quote.inputs.city)
+    if (offerError) return NextResponse.json({ success: false, error: offerError }, { status: 409 })
+    if ((accepted || machineClean || body.expectedDocumentVersion !== undefined) && body.expectedDocumentVersion !== quote.finalDocument.version) {
       return NextResponse.json({ success: false, error: 'The saved quote has changed. Reopen and preview the latest saved correction before sending.' }, { status: 409 })
     }
     if (accepted && quote.sentAt) {
@@ -55,6 +59,7 @@ export async function POST(request: NextRequest, props: { params: Promise<{ ref:
       const preview = await buildUpdatedQuoteEmail(params.ref, quote.finalDocument.inputs, quote.finalDocument.displayPrice, {
         isUpdate: quote.hasPreviousQuoteEmail === true, validUntil: quote.validUntil, to, agentCc: routing.cc, agentReplyTo: routing.replyTo, subject, message: richMessage.text, messageHtml: richMessage.html,
         includeConsumablesCatalogue: quote.finalDocument.firmQuoteDraft.includeConsumablesCatalogue,
+        machineClean,
       })
       return NextResponse.json({ success: true, preview }, { headers: { 'Cache-Control': 'no-store' } })
     }
@@ -70,7 +75,9 @@ export async function POST(request: NextRequest, props: { params: Promise<{ ref:
     }
     const finalQuote = await getPublicQuoteWorkflowByRef(params.ref, 'final')
     if (!finalQuote) throw new Error('Final document unavailable after send claim.')
+    if (finalQuote.finalDocument?.version !== quote.finalDocument.version) throw new Error('Final document version changed after send claim.')
     const providerResult = await sendUpdatedQuoteEmail(finalQuote.quoteRef, finalQuote.inputs, finalQuote.displayPrice, {
+      machineClean,
       archiveBeforeSend: async payload => { await archiveFinalQuoteEmail(attemptId!, payload); providerCallStarted = true },
       isUpdate: quote.hasPreviousQuoteEmail === true, validUntil: quote.validUntil, to, agentCc: routing.cc, agentReplyTo: routing.replyTo, subject, message: richMessage.text, messageHtml: richMessage.html, includeConsumablesCatalogue: finalQuote.firmQuoteDraft.includeConsumablesCatalogue,
     })

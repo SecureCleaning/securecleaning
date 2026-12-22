@@ -33,6 +33,7 @@ export default async function QuoteByRefPage(
           documentVariant={quote.variant}
           customerJourney={quote.customerJourney}
           isFirmPrice={quote.isFirmPrice}
+          machineClean={quote.machineClean}
           includeConsumablesCatalogue={quote.includeConsumablesCatalogue}
           documentAccessToken={searchParams?.access}
           bookingHandoffToken={(await verifyQuoteBookingHandoffToken(params.ref, searchParams?.handoff)) ? searchParams?.handoff : undefined}

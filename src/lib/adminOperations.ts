@@ -44,6 +44,10 @@ export async function resendQuoteEmailByRef(quoteRef: string) {
   const quote = await getPublicQuoteWorkflowByRef(quoteRef)
   if (!quote) throw new Error('Quote not found.')
 
+  // The dashboard shortcut sends a remote estimate, not the reviewed final document.
+  if (quote.firmQuoteDraft?.machineClean || quote.finalDocument?.firmQuoteDraft.machineClean) {
+    throw new Error('Open the quote workbench to review the machine clean and email the final quote.')
+  }
   await sendQuoteEmail(quote.quoteRef, quote.inputs, quote.result, quote.displayPrice, quote.validUntil)
   await writeAuditLog('quote', quoteRef, 'email_resent')
   return { success: true }

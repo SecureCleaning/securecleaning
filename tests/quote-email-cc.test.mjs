@@ -10,6 +10,7 @@ process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'test-anon-key'
 process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key'
 
 const quoteTerms = await import('../src/lib/quoteTerms.ts')
+const machineClean = await import('../src/lib/machineClean.ts')
 const quoteTermsPdf = JSON.parse(readFileSync(new URL('../src/content/quote-service-terms-pdf.json', import.meta.url), 'utf8'))
 const crmPolicy = await import('../src/lib/clientCrmPolicy.ts')
 const availability = await import('../src/lib/availability.ts')
@@ -162,6 +163,7 @@ function emailFixture(options = {}) {
   const lookups = []
   const capabilities = []
   const exports = loadTs('src/lib/email.ts', {
+    './machineClean': machineClean,
     './quoteTerms': quoteTerms, '@/content/quote-service-terms-pdf.json': { default: quoteTermsPdf },
     './emailFailureAlerts': { reportEmailFailure: async () => {} },
     './emailRecipientPolicy': { checkEmailRecipientPolicy: async () => 'allowed' },
@@ -222,6 +224,7 @@ test('final/revised quote and scope link preserve client content in a single sha
   assert.match(payload.html, /<strong>Agreed changes<\/strong>/)
   assert.match(payload.html, /variant=final/)
   assert.match(payload.html, /View Consumables Pricing/)
+  assert.doesNotMatch(payload.html, /Free machine clean|Commercial Deep Cleans/)
   await fixture.sendScopeOfWorksEmail('SC-TEST', inputs, 'final')
   assert.equal(fixture.payloads.length, 2)
   assert.deepEqual([...fixture.payloads[1].cc], ['agent@example.com'])
@@ -270,7 +273,7 @@ function finalRouteFixture(kind, options = {}) {
   const calls = []
   const { QuoteAgentEmailError } = recipientFixture()
   class EmailProviderRejectedError extends Error {}
-  const finalDocument = { inputs, version: 2, displayPrice: { low: 100, high: 100 }, firmQuoteDraft: {} }
+  const finalDocument = { inputs: options.finalInputs ?? inputs, version: 2, displayPrice: { low: 100, high: 100 }, firmQuoteDraft: { machineClean: options.offer } }
   const quote = { id: 'quote-id', quoteRef: 'SC-TEST', inputs, workflowColumnsAvailable: true, finalDocument, firmQuoteDraft: { status: options.acceptedQuote ? 'accepted' : 'reviewed' }, status: options.acceptedQuote ? 'accepted' : 'pending', hasPreviousQuoteEmail: options.previousEmail === true, sentAt: options.alreadySent ? '2026-11-27' : null }
   const config = { assignees: [{ id: 'regional', name: 'Sample Agent', active: true }] }
   const exports = loadTs(kind === 'admin'
@@ -287,6 +290,7 @@ function finalRouteFixture(kind, options = {}) {
     '@/lib/clientCrmQuoteAccess': { canAvailabilityAgentAccessQuote: async () => options.inRegion !== false },
     '@/lib/staffAccounts': { getStaffAccountById: async () => null },
     '@/lib/quoteWorkflow': { getFinalQuoteReadiness: () => ({ ready: true }) },
+    '@/lib/machineClean': machineClean,
     '@/lib/finalQuoteSendPolicy': sendPolicy,
     '@/lib/quoteSmsRequest': { recordQuoteSmsRequest: async input => { calls.push(['permission', input]); if (options.permissionError) throw new Error('Database unavailable'); return true } },
     '@/lib/quoteEmailRecipients': { QuoteAgentEmailError, getQuoteEmailRouting: async () => {
@@ -305,17 +309,42 @@ function finalRouteFixture(kind, options = {}) {
       archiveFinalQuoteEmail: async () => { calls.push('archive'); if (options.archiveError) throw new Error('Archive failed') },
       getQuoteWorkflowByRef: async () => quote,
       createFinalQuoteSendAttempt: async () => { calls.push('claim'); return options.claimed !== false },
-      getPublicQuoteWorkflowByRef: async () => ({ ...quote, displayPrice: { low: 100, high: 100 } }),
+      getPublicQuoteWorkflowByRef: async () => ({ ...quote, ...finalDocument, finalDocument: options.replacedAfterClaim ? { ...finalDocument, version: 3 } : finalDocument }),
       recordFinalQuoteProviderAccepted: async (...args) => { calls.push(['accepted', ...args]) },
       completeFinalQuoteSend: async () => { calls.push('complete'); return { sentAt: '2026-09-17' } },
       recordFinalQuoteSendFailure: async (...args) => { calls.push(['failed', ...args]) },
     },
   })
-  const request = { json: async () => ({ to: options.recipient ?? inputs.email, previewOnly: options.previewOnly, expectedDocumentVersion: options.version, quoteRequestConfirmed: options.confirmed, cc: 'attacker@example.com', agentCc: ['attacker@example.com'] }) }
+  const request = { json: async () => ({ to: options.recipient ?? inputs.email, previewOnly: options.previewOnly, expectedDocumentVersion: options.version, quoteRequestConfirmed: options.confirmed, cc: 'attacker@example.com', agentCc: ['attacker@example.com'], machineClean: { method: 'extraction', sqm: 32 } }) }
   return { calls, run: () => exports.POST(request, { params: Promise.resolve({ assigneeId: 'regional', ref: 'SC-TEST' }) }) }
 }
 
 for (const kind of ['admin', 'agent']) {
+  test(`${kind} quote preview and send honour the saved offer only and reject missing or stale versions`, async () => {
+    const offer = { method: 'scrub', sqm: 100, area: 'Reception tiles' }
+    for (const previewOnly of [true, false]) {
+      const action = previewOnly ? 'preview' : 'send'
+      for (const saved of [offer, undefined]) {
+        const fixture = finalRouteFixture(kind, { offer: saved, previewOnly, version: 2 })
+        assert.equal((await fixture.run()).status, 200)
+        const options = fixture.calls.find(call => Array.isArray(call) && call[0] === action)[4]
+        assert.deepEqual(options.machineClean, saved)
+        if (previewOnly) assert.deepEqual(fixture.calls.map(c => Array.isArray(c) ? c[0] : c), ['resolve', 'preview'])
+      }
+      for (const invalid of [
+        { version: undefined }, { version: 1 }, { offer: { ...offer, sqm: 101 } },
+        { finalInputs: { ...inputs, city: 'sydney' } }, { finalInputs: { ...inputs, isSpringClean: true } },
+      ]) {
+        const fixture = finalRouteFixture(kind, { offer, version: 2, previewOnly, confirmed: true, ...invalid })
+        assert.equal((await fixture.run()).status, 409)
+        assert.deepEqual(fixture.calls, [])
+      }
+    }
+    const changed = finalRouteFixture(kind, { offer, version: 2, replacedAfterClaim: true })
+    assert.equal((await changed.run()).status, 500)
+    assert.deepEqual(changed.calls.map(c => Array.isArray(c) ? c[0] : c), ['resolve', 'claim', 'failed'])
+  })
+
   test(`${kind} quote send resolves CC before claim and ignores requested CC addresses`, async () => {
     const fixture = finalRouteFixture(kind)
     const response = await fixture.run()
@@ -534,6 +563,37 @@ test('final quote preview shares the sent renderer without issuing access or sen
  assert.equal(f.capabilities.length,1);assert.equal(f.payloads.length,1)
  assert.equal(f.payloads[0].html.replaceAll('&access=document-token',''),preview.html)
  assert.equal(f.payloads[0].subject,preview.subject)
+})
+test('reviewed machine clean appears once in preview, archive and provider email independently of the rich message', async () => {
+  for (const offer of [
+    { method: 'scrub', sqm: 100, area: 'Tiles & foyer <sample>' },
+    { method: 'extraction', sqm: 42.25, area: 'Boardroom carpet' },
+  ]) {
+    const f = emailFixture()
+    let archived
+    const options = {
+      machineClean: offer, messageHtml: '<p>Custom <strong>wording</strong></p>',
+      includeConsumablesCatalogue: true, archiveBeforeSend: async payload => { archived = payload.html },
+    }
+    const price = { low: 140, high: 140 }
+    const preview = await f.buildUpdatedQuoteEmail('SC-TEST', inputs, price, options)
+    assert.equal(f.capabilities.length, 0)
+    assert.equal(f.payloads.length, 0)
+    assert.equal(archived, undefined)
+    assert.equal(preview.html.split('Free machine clean · $0.00').length, 2)
+    assert.ok(preview.html.includes(escapeHtml(machineClean.machineCleanDescription(offer))))
+    assert.ok(preview.html.includes(escapeHtml(offer.area)))
+    assert.ok(preview.html.includes(String(offer.sqm)))
+    assert.match(preview.html, /Commercial Deep Cleans/)
+    assert.match(preview.html, /Custom <strong>wording<\/strong>/)
+    assert.match(preview.html, /View Consumables Pricing/)
+    assert.match(preview.html, /\$140/)
+    assert.doesNotMatch(preview.html, /Tiles & foyer|<sample>/)
+    await f.sendUpdatedQuoteEmail('SC-TEST', inputs, price, options)
+    assert.equal(f.payloads.length, 1)
+    assert.equal(archived, f.payloads[0].html)
+    assert.equal(archived.replaceAll('&access=document-token', ''), preview.html)
+  }
 })
 for (const kind of ['admin','agent']) {
  test(`${kind} preview does not record consent, claim a send or contact provider`, async () => {

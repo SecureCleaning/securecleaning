@@ -1,3 +1,4 @@
+import { isMachineClean, machineCleanDescription, machineCleanEligible } from './machineClean'
 import type { QuoteSectionTitle } from '@/lib/quoteSections'
 import { formatPriceRange } from '@/lib/quoteEngine'
 import type { QuoteInputs, QuoteResult } from '@/lib/types'
@@ -135,12 +136,16 @@ export function getRoomScopeSelectedOptions(
   return options
 }
 
-function getGlobalSelectedOptions(inputs: QuoteInputs) {
+function getGlobalSelectedOptions(inputs: QuoteInputs, draft: FirmQuoteDraft) {
   const options: string[] = []
+  const offer = isMachineClean(draft.machineClean) && machineCleanEligible(inputs) ? draft.machineClean : undefined
+  if (offer) options.push('Free machine clean - $0.00. ' + machineCleanDescription(offer))
 
   if (inputs.addOns.glassCleaningRequired) options.push('Glass cleaning requested - quoted separately')
   if (inputs.addOns.highTouchDisinfection) options.push('High-touch disinfection')
-  if (inputs.addOns.carpetSteam) options.push('Carpet steam cleaning requested - quoted separately')
+  if (inputs.addOns.carpetSteam) options.push(offer?.method === 'extraction'
+    ? 'Additional carpet cleaning is quoted separately'
+    : 'Carpet steam cleaning requested - quoted separately')
   if (inputs.addOns.consumables) options.push('Consumables supply')
   return options
 }
@@ -224,7 +229,7 @@ export function buildClientScopeReport(
   const priceLabel = customerJourney === 'agent_created' && !price.isFirm
     ? 'Quote price per visit'
     : price.label
-  const globalOptions = getGlobalSelectedOptions(draft.revisedInputs)
+  const globalOptions = getGlobalSelectedOptions(draft.revisedInputs, draft)
 
   return {
     quoteRef,

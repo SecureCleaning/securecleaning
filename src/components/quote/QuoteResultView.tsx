@@ -1,6 +1,8 @@
 'use client'
 
 import Link from 'next/link'
+import MachineCleanSummary from '@/components/quote/MachineCleanSummary'
+import type { MachineClean } from '@/lib/machineClean'
 import { QUOTE_TERMS_PATH, QUOTE_TERMS_PDF_PATH, quoteValidityLabel } from '@/lib/quoteTerms'
 import type { QuoteResult as QuoteResultType, QuoteInputs } from '@/lib/types'
 import { isBathroomRoomScopeType, sanitizePublicRoomScope, summarizePublicRoomScope } from '@/lib/publicRoomScope'
@@ -21,6 +23,7 @@ interface QuoteResultViewProps {
   bookingHandoffToken?: string
   customerJourney?: QuoteCustomerJourney
   isFirmPrice?: boolean
+  machineClean?: MachineClean
   includeConsumablesCatalogue?: boolean
 }
 
@@ -65,11 +68,13 @@ export default function QuoteResultView({
   documentAccessToken,
   customerJourney = 'online_enquiry',
   isFirmPrice = false,
+  machineClean,
   includeConsumablesCatalogue = false,
 }: QuoteResultViewProps) {
   const cityLabel = inputs.city === 'brisbane' ? 'Queensland' : inputs.city === 'melbourne' ? 'Melbourne' : 'Sydney'
   const hasEmailIssue = emailSent === false
   const isAgentCreated = customerJourney === 'agent_created'
+  const offer = documentVariant === 'final' ? machineClean : undefined
   const isConfirmedPrice = documentVariant === 'final' || isFirmPrice
   const showSelfServiceActions = documentVariant !== 'final' && isSelfServiceQuoteJourney(customerJourney)
   const roomScopeSummary = summarizePublicRoomScope(
@@ -126,10 +131,11 @@ export default function QuoteResultView({
         <p className="text-5xl font-black mb-1">{formatPriceRange(result.totalLow, result.totalHigh)}</p>
         <p className="text-gray-400 text-sm">{isConfirmedPrice ? 'Fixed price per visit' : isAgentCreated ? 'Quote price per visit' : 'Price range per visit'} · Excl. GST</p>
         {result.carpetSteamSeparate && (
-          <p className="mt-3 text-amber-300 text-sm">* Carpet steam cleaning quoted separately</p>
+          <p className="mt-3 text-amber-300 text-sm">* {offer?.method === 'extraction' ? 'Additional carpet cleaning is quoted separately' : 'Carpet steam cleaning quoted separately'}</p>
         )}
       </div>
 
+      {offer ? <div className="mb-6"><MachineCleanSummary offer={offer} /></div> : null}
       <div className="bg-white rounded-xl border border-gray-200 p-6 mb-6">
         <h2 className="font-bold text-gray-900 mb-4">Service Summary</h2>
         <div className="space-y-3 text-sm">

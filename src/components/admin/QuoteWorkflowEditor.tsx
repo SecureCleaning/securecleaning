@@ -1,5 +1,8 @@
 'use client'
 
+import MachineCleanFields from '@/components/admin/MachineCleanFields'
+import MachineCleanSummary from '@/components/quote/MachineCleanSummary'
+import { machineCleanEligible, machineCleanError, type MachineClean } from '@/lib/machineClean'
 import QuoteEmailTemplateEditor from '@/components/admin/QuoteEmailTemplateEditor'
 import { firstQuoteWording, quoteEmailDraft as mergeQuoteEmailDraft } from '@/lib/quoteEmailTemplate'
 import { QUOTE_TERMS_PDF_PATH } from '@/lib/quoteTerms'
@@ -184,6 +187,7 @@ export default function QuoteWorkflowEditor({
     }
   }, [])
   const [savedEmailDraft, setSavedEmailDraft] = useState(JSON.stringify(quote.firmQuoteDraft))
+  const [savedOffer, setSavedOffer] = useState(quote.finalDocument?.firmQuoteDraft.machineClean)
   const [acceptedVersionEmailed, setAcceptedVersionEmailed] = useState(Boolean(quote.sentAt))
   const [reviewedEmailKey, setReviewedEmailKey] = useState('')
   const [finalPublished, setFinalPublished] = useState(Boolean(quote.finalDocument))
@@ -248,11 +252,28 @@ export default function QuoteWorkflowEditor({
     [roomTypeConfig]
   )
   const savedQuoteOptions = useMemo(() => getSavedQuoteOptions(roomTypeConfig), [roomTypeConfig])
-  const emailReviewKey = JSON.stringify([documentVersion, quoteEmailDraft, quoteEmailRich])
+  const offer = firmQuoteDraft.machineClean
+  const offerError = machineCleanError(offer, derivedInputs, quote.inputs.city)
+  const emailReviewKey = JSON.stringify([documentVersion, quoteEmailDraft, quoteEmailRich, offer])
   const acceptedEmailNeedsSave = JSON.stringify(firmQuoteDraft) !== savedEmailDraft || !finalPublished
   const isAcceptedFinal = quote.status === 'accepted' || firmQuoteDraft.status === 'accepted'
-  const canReviseFinal = (Boolean(quote.finalDocument) || isAcceptedFinal) && (!isAcceptedFinal || canReviseAcceptedFinal)
+  const canReviseFinal = (finalPublished || isAcceptedFinal) && (!isAcceptedFinal || canReviseAcceptedFinal)
   const acceptedEditingLocked = isAcceptedFinal && !canReviseFinal
+
+  // Keep an unsaved revision (including removal) out of a saved-version email.
+  const offerNeedsSave = finalPublished && Boolean(offer || savedOffer) && acceptedEmailNeedsSave
+  const emailBlocked = Boolean(offerError) || offerNeedsSave ||
+    (isAcceptedFinal && (acceptedEmailNeedsSave || acceptedVersionEmailed))
+  const previewRequired = (Boolean(offer) || isAcceptedFinal) && reviewedEmailKey !== emailReviewKey
+
+  function updateMachineClean(machineClean?: MachineClean) {
+    setFirmQuoteDraft(current => ({ ...current, machineClean }))
+    setSaveState({ saving: false, message: null, error: null })
+    setReviewedEmailKey('')
+    setQuoteEmailPreview(null)
+    setQuoteEmailComposerOpen(false)
+    setQuoteEmailAction({ busy: false, message: null, error: null })
+  }
 
   function openPreview(options?: { smooth?: boolean }) {
     const behavior = options?.smooth === false ? 'auto' : 'smooth'
@@ -325,13 +346,15 @@ export default function QuoteWorkflowEditor({
   }
 
   async function previewQuoteEmail() {
+    if (emailBlocked) return
+    setReviewedEmailKey('')
     setQuoteEmailPreview(null)
     setQuoteEmailPreviewBusy(true)
     setQuoteEmailAction({ busy: false, message: null, error: null })
     try {
       const response = await fetch(updatedQuoteApiPath, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...quoteEmailDraft, messageHtml: quoteEmailRich.html, messageDocument: quoteEmailRich.document, previewOnly: true, expectedDocumentVersion: isAcceptedFinal ? documentVersion : undefined }),
+        body: JSON.stringify({ ...quoteEmailDraft, messageHtml: quoteEmailRich.html, messageDocument: quoteEmailRich.document, previewOnly: true, expectedDocumentVersion: documentVersion ?? undefined }),
       })
       const result = await response.json()
       if (!response.ok || !result.success || !result.preview) throw new Error(result.error || 'Unable to preview the email.')
@@ -343,14 +366,14 @@ export default function QuoteWorkflowEditor({
   }
 
   async function sendUpdatedQuote() {
-    if (isAcceptedFinal && (acceptedEmailNeedsSave || acceptedVersionEmailed || reviewedEmailKey !== emailReviewKey)) return
+    if (emailBlocked || previewRequired) return
     setQuoteEmailAction({ busy: true, message: null, error: null })
 
     try {
       const response = await fetch(updatedQuoteApiPath, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...quoteEmailDraft, expectedDocumentVersion: isAcceptedFinal ? documentVersion : undefined, quoteRequestConfirmed, messageHtml: quoteEmailRich.html, messageDocument: quoteEmailRich.document }),
+        body: JSON.stringify({ ...quoteEmailDraft, expectedDocumentVersion: documentVersion ?? undefined, quoteRequestConfirmed, messageHtml: quoteEmailRich.html, messageDocument: quoteEmailRich.document }),
       })
       const result = await response.json()
       if (!response.ok || !result.success) throw new Error(result.error || 'Failed to email the updated quote.')
@@ -368,7 +391,7 @@ export default function QuoteWorkflowEditor({
   }
 
   async function openFinalQuoteEmail() {
-    if (firmQuoteDraft.status === 'sent' || (isAcceptedFinal && (acceptedEmailNeedsSave || acceptedVersionEmailed))) return
+    if (firmQuoteDraft.status === 'sent' || emailBlocked) return
     if (finalPublished) {
       if (!quoteTemplateReset) await loadQuoteTemplate()
       setQuoteEmailComposerOpen(true)
@@ -400,10 +423,14 @@ export default function QuoteWorkflowEditor({
 
       if (!quoteTemplateReset) await loadQuoteTemplate()
       setFirmQuoteDraft(reviewedDraft)
+      setSavedEmailDraft(JSON.stringify(reviewedDraft))
+      setSavedOffer(reviewedDraft.machineClean)
+      setDocumentVersion(result.documentVersion ?? 1)
+      setReviewedEmailKey('')
       setFinalPublished(true)
       setQuoteEmailDraft((current) => ({ ...current, to: derivedInputs.email.trim().toLowerCase() }))
       setQuoteEmailComposerOpen(true)
-      setSaveState({ saving: false, message: 'Final quote reviewed and published. It is now locked and ready to send.', error: null })
+      setSaveState({ saving: false, message: 'Final quote saved. Review the email before sending. Any further changes need a saved revision.', error: null })
       setQuoteEmailAction({ busy: false, message: 'Final quote prepared. Review the email below, then send it to the client.', error: null })
     } catch (error) {
       setQuoteEmailAction({
@@ -441,10 +468,14 @@ export default function QuoteWorkflowEditor({
   }
 
   async function handleSave(previewAfterSave = true) {
+    if (offerError) {
+      setSaveState({ saving: false, message: null, error: offerError })
+      return
+    }
     setSaveState({ saving: true, message: null, error: null })
 
     try {
-      const isRevision = Boolean(quote.finalDocument) || (isAcceptedFinal && finalPublished)
+      const isRevision = finalPublished
       const initializeAccepted = isAcceptedFinal && !isRevision
       if (initializeAccepted && !canReviseAcceptedFinal) throw new Error('Only the owner can correct an accepted quote.')
       if (isRevision && (!canReviseFinal || !documentVersion)) {
@@ -476,10 +507,11 @@ export default function QuoteWorkflowEditor({
       const savedDraft = result.status === 'accepted' ? { ...submittedDraft, status: 'accepted' as const } : submittedDraft
       setFirmQuoteDraft(savedDraft)
       setSavedEmailDraft(JSON.stringify(savedDraft))
+      setSavedOffer(savedDraft.machineClean)
       setAcceptedVersionEmailed(false)
       setReviewedEmailKey('')
       setQuoteEmailPreview(null)
-      if (result.revised && Number.isInteger(result.documentVersion)) setDocumentVersion(result.documentVersion)
+      if (Number.isInteger(result.documentVersion)) setDocumentVersion(result.documentVersion)
       if (result.status === 'reviewed' || result.status === 'accepted') setFinalPublished(true)
       if (result.status === 'reviewed' || result.status === 'accepted') {
         setQuoteEmailDraft((current) => ({ ...current, to: derivedInputs.email.trim().toLowerCase() }))
@@ -491,7 +523,7 @@ export default function QuoteWorkflowEditor({
             ? `Accepted quote correction version ${result.documentVersion} saved. The quote remains accepted and the client quote and scope now use this version.`
             : `Revised final quote version ${result.documentVersion} saved. The client scope now uses this version; resend the final quote when ready.`
           : result.status === 'reviewed'
-          ? 'Final quote reviewed and published. It is now locked and ready to send.'
+          ? 'Final quote saved. Review the email before sending. Any further changes need a saved revision.'
           : 'Inspection summary and firm quote draft saved.',
         error: null,
       })
@@ -692,7 +724,7 @@ export default function QuoteWorkflowEditor({
             <button
               type="button"
               onClick={() => handleSave()}
-              disabled={saveState.saving}
+              disabled={saveState.saving || quoteEmailAction.busy || quoteEmailPreviewBusy || Boolean(offerError)}
               className="rounded-lg bg-green-600 px-3 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
             >
               {saveState.saving ? 'Saving revised final…' : isAcceptedFinal ? 'Save accepted correction' : 'Save revised final'}
@@ -727,7 +759,7 @@ export default function QuoteWorkflowEditor({
             <button
               type="button"
               onClick={() => quoteEmailComposerOpen ? setQuoteEmailComposerOpen(false) : void openFinalQuoteEmail()}
-              disabled={quoteEmailAction.busy || saveState.saving || firmQuoteDraft.status === 'sent' || (isAcceptedFinal && (acceptedEmailNeedsSave || acceptedVersionEmailed))}
+              disabled={quoteEmailAction.busy || saveState.saving || firmQuoteDraft.status === 'sent' || (!quoteEmailComposerOpen && emailBlocked)}
               className="rounded-lg border border-green-200 bg-green-600 px-3 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
             >
               {quoteEmailAction.busy ? quoteEmailComposerOpen ? 'Sending...' : 'Preparing final quote...' : quoteEmailComposerOpen ? 'Close email' : isAcceptedFinal ? acceptedVersionEmailed ? 'Accepted revision emailed' : 'Email revised accepted quote' : firmQuoteDraft.status === 'sent' ? 'Final quote sent' : finalPublished ? 'Edit quote email' : 'Prepare final quote & email'}
@@ -759,6 +791,8 @@ export default function QuoteWorkflowEditor({
       </div>
       {scopeAction.message ? <div className="mb-4 rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-800">{scopeAction.message}</div> : null}
       {scopeAction.error ? <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{scopeAction.error}</div> : null}
+      {offerError ? <p role="alert" className="mb-4 text-sm text-red-800">{offerError}</p> : null}
+      {offerNeedsSave && !isAcceptedFinal ? <p className="mb-4 text-sm text-amber-800">Save the revised final before previewing or sending the email.</p> : null}
       {isAcceptedFinal && acceptedEmailNeedsSave ? <p className="mb-4 text-sm text-amber-800">Save accepted correction first, then email the saved revision. Preview the email before sending.</p> : null}
       {quoteEmailAction.message ? <div className="mb-4 rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-800">{quoteEmailAction.message}</div> : null}
       {quoteEmailAction.error ? <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{quoteEmailAction.error}</div> : null}
@@ -808,6 +842,12 @@ export default function QuoteWorkflowEditor({
               />
             </label>
           </div>
+          {offer && !offerError ? (
+            <div className="my-4">
+              <p className="mb-2 text-sm font-medium text-teal-900">Included automatically below the price. Preview the email before sending.</p>
+              <MachineCleanSummary offer={offer} />
+            </div>
+          ) : null}
           <RichEmailEditor mergeFields={[INDUSTRY_MERGE_FIELD]} value={createRichEmailContent({ text: quoteEmailDraft.message, ...quoteEmailRich })} resetKey={`quote-email-${quote.quoteRef}-${quoteTemplateReset}`} disabled={quoteEmailPreviewBusy || quoteEmailAction.busy} label="Message" onChange={content => { setQuoteEmailPreview(null); setQuoteEmailDraft(current => ({ ...current, message: content.text })); setQuoteEmailRich({ html: content.html, document: content.document }) }} />
           <label className="mt-3 flex items-start gap-3 text-sm text-gray-700">
             <input type="checkbox" checked={quoteRequestConfirmed} onChange={e => setQuoteRequestConfirmed(e.target.checked)} className="mt-1 h-4 w-4" />
@@ -815,11 +855,11 @@ export default function QuoteWorkflowEditor({
           </label>
           <EmailPreviewModal open={Boolean(quoteEmailPreview)} title="Final quote email preview" subject={quoteEmailPreview?.subject ?? ''} from={quoteEmailPreview?.from} to={quoteEmailPreview?.to} cc={quoteEmailPreview?.cc?.join(', ')} replyTo={quoteEmailPreview?.replyTo} html={quoteEmailPreview?.html ?? ''} attachments={[{ filename: 'Quote & Service Terms.pdf', url: QUOTE_TERMS_PDF_PATH }]} onClose={() => setQuoteEmailPreview(null)} />
           <div className="mt-3 flex justify-end gap-3">
-            <button type="button" onClick={() => void previewQuoteEmail()} disabled={quoteEmailPreviewBusy || quoteEmailAction.busy || saveState.saving} className="rounded-lg border border-green-700 bg-white px-4 py-2 text-sm font-semibold text-green-800 disabled:opacity-60">{quoteEmailPreviewBusy ? 'Preparing preview...' : 'Preview email'}</button>
+            <button type="button" onClick={() => void previewQuoteEmail()} disabled={quoteEmailPreviewBusy || quoteEmailAction.busy || saveState.saving || emailBlocked} className="rounded-lg border border-green-700 bg-white px-4 py-2 text-sm font-semibold text-green-800 disabled:opacity-60">{quoteEmailPreviewBusy ? 'Preparing preview...' : 'Preview email'}</button>
             <button
               type="button"
               onClick={sendUpdatedQuote}
-              disabled={quoteEmailPreviewBusy || quoteEmailAction.busy || saveState.saving || (isAcceptedFinal && (acceptedEmailNeedsSave || acceptedVersionEmailed || reviewedEmailKey !== emailReviewKey))}
+              disabled={quoteEmailPreviewBusy || quoteEmailAction.busy || saveState.saving || emailBlocked || previewRequired}
               className="rounded-lg bg-green-600 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
             >
               {quoteEmailAction.busy ? 'Sending...' : isAcceptedFinal ? 'Send revised accepted quote' : 'Send final quote'}
@@ -842,6 +882,7 @@ export default function QuoteWorkflowEditor({
           <div className="text-sm text-gray-500 mt-1">Per visit · excl. GST · finalised after inspection review</div>
         </div>
 
+        {offer && !offerError ? <MachineCleanSummary offer={offer} /> : null}
         <div>
           <div className="text-xs uppercase tracking-wide text-gray-500 mb-2">Quoted areas</div>
           <div className="space-y-2">
@@ -1157,7 +1198,7 @@ export default function QuoteWorkflowEditor({
                   <button
                     type="button"
                     onClick={() => handleSave(false)}
-                    disabled={saveState.saving || acceptedEditingLocked || (finalPublished && !canReviseFinal)}
+                    disabled={saveState.saving || quoteEmailAction.busy || quoteEmailPreviewBusy || Boolean(offerError) || acceptedEditingLocked || (finalPublished && !canReviseFinal)}
                     className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-sm font-semibold text-indigo-800 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {saveState.saving ? 'Saving...' : 'Save'}
@@ -1800,6 +1841,13 @@ export default function QuoteWorkflowEditor({
                 <span className="mt-1 block text-xs text-gray-500">This appears in the client scope. Do not include keys, alarm details, hazards, staff actions, or other internal notes.</span>
               </label>
             </div>
+            <MachineCleanFields
+              offer={offer}
+              eligible={machineCleanEligible(derivedInputs, quote.inputs.city)}
+              disabled={saveState.saving || quoteEmailAction.busy || quoteEmailPreviewBusy || acceptedEditingLocked || (finalPublished && !canReviseFinal)}
+              error={offerError}
+              onChange={updateMachineClean}
+            />
             <label className="mt-5 flex items-start gap-3 rounded-xl border border-teal-200 bg-teal-50 p-4 text-sm">
               <input
                 type="checkbox"
@@ -1848,7 +1896,7 @@ export default function QuoteWorkflowEditor({
           <button
             type="button"
             onClick={() => handleSave()}
-            disabled={saveState.saving || acceptedEditingLocked || (finalPublished && !canReviseFinal)}
+            disabled={saveState.saving || quoteEmailAction.busy || quoteEmailPreviewBusy || Boolean(offerError) || acceptedEditingLocked || (finalPublished && !canReviseFinal)}
             className="rounded-xl bg-green-600 px-6 py-3 text-sm font-semibold text-white hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-70"
           >
             {saveState.saving

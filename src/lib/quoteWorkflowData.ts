@@ -164,7 +164,9 @@ export async function getPublicScopeDocumentByRef(quoteRef: string, variant: Quo
   if (!await resolveQuoteCapability(quoteRef, token, 'document', variant) && !await canStaffAccessQuote(quoteRef)) return null
   const quote = await getPublicQuoteWorkflowByRef(quoteRef, variant)
   if (!quote) return null
-  return buildClientScopeReport(quote.quoteRef, quote.inputs, quote.result, quote.firmQuoteDraft, quote.roomTypeConfig,
+  // Only the versioned, reviewed document may promise the inclusion to the client.
+  const draft = variant === 'final' ? quote.firmQuoteDraft : { ...quote.firmQuoteDraft, machineClean: undefined }
+  return buildClientScopeReport(quote.quoteRef, quote.inputs, quote.result, draft, quote.roomTypeConfig,
     quote.validUntil, quote.createdAt, quote.pricingPreview, quote.customerJourney)
 }
 

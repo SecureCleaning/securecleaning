@@ -1,3 +1,4 @@
+import { machineCleanError } from '@/lib/machineClean'
 import { getWorkflowInputError, validWorkflowInput } from '@/lib/securityInput'
 import { rejectLargePayload } from '@/lib/abuseProtection'
 import { NextRequest, NextResponse } from 'next/server'
@@ -58,6 +59,10 @@ export async function POST(request: NextRequest, props: { params: Promise<{ ref:
 
     const inspectionReport = parseInspectionReport(body?.inspectionReport, quote.inputs)
     const firmQuoteDraft = parseFirmQuoteDraft(body?.firmQuoteDraft, quote.inputs, roomTypeConfig)
+    if (firmQuoteDraft.machineClean) {
+      const error = machineCleanError(firmQuoteDraft.machineClean, firmQuoteDraft.revisedInputs, quote.inputs.city)
+      if (error) return NextResponse.json({ success: false, error }, { status: 400 })
+    }
     const readiness = getFinalQuoteReadiness({ ...firmQuoteDraft, status: 'reviewed' })
     if ((firmQuoteDraft.status === 'reviewed' || firmQuoteDraft.status === 'accepted') && !readiness.ready) {
       return NextResponse.json({ success: false, error: readiness.errors[0] }, { status: 400 })
@@ -98,10 +103,10 @@ export async function POST(request: NextRequest, props: { params: Promise<{ ref:
     }
 
     if (firmQuoteDraft.status === 'reviewed') {
-      await reviewQuoteWorkflowByRef(params.ref, inspectionReport, firmQuoteDraft, actor, await getQuotePricingConfig(), roomTypeConfig)
-    } else {
-      await saveQuoteWorkflowByRef(params.ref, inspectionReport, firmQuoteDraft)
+      const document = await reviewQuoteWorkflowByRef(params.ref, inspectionReport, firmQuoteDraft, actor, await getQuotePricingConfig(), roomTypeConfig)
+      return NextResponse.json({ success: true, status: firmQuoteDraft.status, documentVersion: document.version })
     }
+    await saveQuoteWorkflowByRef(params.ref, inspectionReport, firmQuoteDraft)
 
     return NextResponse.json({ success: true, status: firmQuoteDraft.status })
   } catch (error) {

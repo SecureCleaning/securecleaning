@@ -1,3 +1,4 @@
+import { isMachineClean, type MachineClean } from './machineClean'
 import type { QuoteSectionTitle } from '@/lib/quoteSections'
 import { calculateQuote } from '@/lib/quoteEngine'
 import type { QuotePricingConfig } from '@/lib/pricing'
@@ -174,6 +175,7 @@ export type FirmQuoteDraft = {
   inclusions: string
   exclusions: string
   serviceCommentary: string
+  machineClean?: MachineClean
   includeConsumablesCatalogue: boolean
 }
 
@@ -714,6 +716,11 @@ export function parseFirmQuoteDraft(
     exclusions: typeof source.exclusions === 'string' ? source.exclusions : fallback.exclusions,
     serviceCommentary: typeof source.serviceCommentary === 'string' ? source.serviceCommentary : fallback.serviceCommentary,
     includeConsumablesCatalogue: source.includeConsumablesCatalogue === true,
+    ...(isMachineClean(source.machineClean) ? { machineClean: {
+      method: source.machineClean.method,
+      sqm: source.machineClean.sqm,
+      ...(source.machineClean.area?.trim() ? { area: source.machineClean.area.trim() } : {}),
+    } } : {}),
     ...(parseCleaningMultipliers(source.cleaningMultipliers) ? { cleaningMultipliers: parseCleaningMultipliers(source.cleaningMultipliers) } : {}),
   }
 }
